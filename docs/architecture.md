@@ -1,8 +1,8 @@
-# PdfCraft architecture
+# PiDF architecture
 
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-23 · **Change:** minor (xtask ci: translation gaps report) · **Target:** Adobe Acrobat Pro (Acrobat DC, continuous track 26.002.21931, macOS)
 
-How PdfCraft is built today. The design rationale and the planned crates live in
+How PiDF is built today. The design rationale and the planned crates live in
 `plan/architecture.md` and `plan/adr/` (local-only); this file describes what is on `main`. Each
 crate's `README.md` has the detail.
 
@@ -15,9 +15,9 @@ handwritten JS/TS, in the product or the build.
 
 | Binary | What it is |
 |---|---|
-| `apps/pdfcraft` | The desktop app (macOS, Windows, Linux, FreeBSD): eframe/egui on wgpu, single instance, Apple events, update check on request |
-| `apps/pdfcraft-cli` | `inspect`, `edit`, `combine`, `extract`, `split`, `run` (any automation tool or a JSON script), `tools`, `ui` (drive the running app), and the opt-in `mcp` server |
-| `apps/pdfcraft-web` | The same egui shell compiled to WebAssembly |
+| `apps/pidf` | The desktop app (macOS, Windows, Linux, FreeBSD): eframe/egui on wgpu, single instance, Apple events |
+| `apps/pidf-cli` | `inspect`, `edit`, `combine`, `extract`, `split`, `run` (any automation tool or a JSON script), `tools`, `ui` (drive the running app), and the opt-in `mcp` server |
+| `apps/pidf-web` | The same egui shell compiled to WebAssembly |
 
 ## Layers
 
@@ -33,16 +33,16 @@ standalone and publishable.
 | L3 core services | `render`, `annot`, `forms`, `js`, `xfa` | Rendering and inspection (bootstrap: vendored `hayro`, `lopdf`); annotation builders and appearance streams; AcroForm model, filling, appearances; sandboxed JavaScript (boa) and FormCalc; XFA template layout and data |
 | L4 features | `edit`, `organize`, `redact`, `xfdf`, `sign`, `ocr`, `create`, `export`, `optimize`, `preflight`, `a11y`, `compare`, `measure`, `print` | One crate per Acrobat tool family |
 | L6 façade | `engine` | Session, open documents, edit history, the command registry and tool catalogue. Frontends never reach past it |
-| L7 platform and frontends | `platform`, `ui-egui`, `automation` | OS services; the egui shell (desktop and web); headless JSON-Schema tools, CLI and MCP |
+| L7 platform and frontends | `platform`, `ui-common`, `ui-egui`, `automation` | OS services; GUI-free theme files and layout presets (`ui-common`, which `xtask layers` keeps free of UI toolkits); the egui shell (desktop and web); headless JSON-Schema tools, CLI and MCP |
 
 Planned crates that the layer table already reserves (`arlington`, `color`, `ops`, `text`, `ml`,
-`security`, `prepress`, `search`, `media`, `ai`, `viewport`, `tools`, `ui-common`) don't exist yet.
+`security`, `prepress`, `search`, `media`, `ai`, `viewport`, `tools`) don't exist yet.
 
 ## Data model and editing
 
 The PDF object graph *is* the model (`crates/engine/README.md` §The editing model):
 
-1. Each open document holds a `pdfcraft_cos::Document`: the parsed objects plus a copy-on-write
+1. Each open document holds a `pidf_cos::Document`: the parsed objects plus a copy-on-write
    overlay. Unknown data is preserved because nothing is rebuilt that wasn't understood.
 2. An edit runs on a clone; on success the previous state goes onto the undo stack. Clones share
    unchanged data, so snapshots are cheap.
@@ -72,7 +72,7 @@ The PDF object graph *is* the model (`crates/engine/README.md` §The editing mod
 
 - PDF in: any revision chain, xref tables or streams, hybrid files, damaged files (repaired and
   logged), all standard-security revisions. Image codecs (DCT, JPX) decode through the bootstrap
-  renderer; CCITT and JBIG2 decode through `pdfcraft-filters` (`decode_ccitt_within`,
+  renderer; CCITT and JBIG2 decode through `pidf-filters` (`decode_ccitt_within`,
   `decode_jbig2_within`, behind `ImageBudget::decode`, the only way to decode an image outside
   the renderer, which shares one allowance across an operation's images) for export, redaction
   and the optimizer, and through the renderer for display. Export ▸ Images decodes JPEG itself.
@@ -88,9 +88,9 @@ Every user-facing feature is reachable headlessly (`AGENTS.md` §3):
 
 - the **command registry** (`crates/engine/src/commands.rs`, 184 commands) generates menus,
   shortcuts and the command palette;
-- the **automation tool table** (`crates/automation`, 141 tools) is shared by `pdfcraft-cli run`
-  and the opt-in **MCP server** (stdio only; `pdfcraft-cli mcp`), confined to `--root`;
-- the opt-in **UI control channel** (`pdfcraft --control FILE`; loopback, per-launch token) lets an
+- the **automation tool table** (`crates/automation`, 141 tools) is shared by `pidf-cli run`
+  and the opt-in **MCP server** (stdio only; `pidf-cli mcp`), confined to `--root`;
+- the opt-in **UI control channel** (`pidf --control FILE`; loopback, per-launch token) lets an
   agent inspect, click, type, run commands and take screenshots of the real interface.
 
 ## Safety
@@ -102,7 +102,7 @@ Every user-facing feature is reachable headlessly (`AGENTS.md` §3):
 
 ## Build and quality gates
 
-`cargo xtask ci` runs fmt, clippy (`-D warnings`), a check of `pdfcraft-cli` without default
+`cargo xtask ci` runs fmt, clippy (`-D warnings`), a check of `pidf-cli` without default
 features, the tests (`xtask test`: cargo-nextest when installed, else `cargo test`, then the
 doctests), `xtask i18n-report` (the strings each interface language has no translation for; it
 never fails), the layering check, the WASM check (one `cargo check` over every crate below L8),

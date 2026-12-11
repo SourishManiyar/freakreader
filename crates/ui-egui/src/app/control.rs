@@ -1,7 +1,7 @@
 use super::*;
 use crate::control;
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// Enable the UI control channel on `ctx` (opt-in; see [`control`]). Returns a client that
     /// sends requests to this app; [`control::serve`] exposes it on loopback.
     pub fn attach_control(&mut self, ctx: &egui::Context) -> control::ControlClient {
@@ -16,18 +16,6 @@ impl PdfCraftApp {
     pub fn set_option(&mut self, key: &str, value: &str) -> Result<(), String> {
         let view = self.active.and_then(|i| self.views.get_mut(i));
         match (key, view) {
-            ("hotbar-size", _) => {
-                let size: f32 = value.parse().map_err(|_| "hotbar-size must be 24–64 pixels")?;
-                if !size.is_finite() || !(24.0..=64.0).contains(&size) {
-                    return Err("hotbar-size must be 24–64 pixels".into());
-                }
-                self.hotbar.button_size = size;
-            }
-            ("hotbar-full-side", _) => {
-                self.hotbar.full_side = value.parse().map_err(|_| "hotbar-full-side must be true or false")?;
-            }
-            ("hotbar-tools", _) => self.hotbar.set_tools(value)?,
-            ("hotbar-side", _) => self.hotbar.place(value)?,
             ("language", _) => {
                 let language = i18n::normalize_pref(value).ok_or_else(|| {
                     let codes: Vec<&str> = std::iter::once(i18n::AUTO).chain(i18n::Lang::all().map(i18n::Lang::code)).collect();
@@ -46,9 +34,6 @@ impl PdfCraftApp {
             }
             ("show_page_edge_shadows", _) => {
                 self.show_page_edge_shadows = value.parse::<bool>().map_err(|_| "show_page_edge_shadows must be true or false")?;
-            }
-            ("update_check_at_start", _) => {
-                self.update_check_at_start = value.parse::<bool>().map_err(|_| "update_check_at_start must be true or false")?;
             }
             ("scroll_speed", _) => {
                 self.scroll_speed = scroll_speed::ScrollSpeed::parse(value).ok_or("scroll_speed must be slow, normal, or fast")?;
@@ -80,10 +65,6 @@ impl PdfCraftApp {
                 let mode = Mode::parse(value).unwrap_or(Mode::AllTools);
                 self.mode_override = Some(mode);
                 self.mode = mode;
-                // As switch_mode: another workspace puts the expanded All tools view away.
-                if mode != Mode::AllTools {
-                    self.all_tools_full = false;
-                }
             }
             ("default-mode", _) => {
                 self.default_mode = Mode::parse(value).ok_or("default-mode must be all, read, edit, convert or sign")?;
@@ -91,16 +72,11 @@ impl PdfCraftApp {
             ("date-format", _) => self.session.set_date_format(value)?,
             ("date-language", _) => self.session.set_date_language(Some(value).filter(|v| *v != "auto"))?,
             ("tool", _) => {
-                let g = pdfcraft_engine::catalog::group(value).ok_or_else(|| format!("unknown tool {value}"))?;
+                let g = pidf_engine::catalog::group(value).ok_or_else(|| format!("unknown tool {value}"))?;
                 self.select_tool(g.id);
             }
             ("left", _) => self.left_open = value != "closed",
-            ("home", _) => {
-                self.active = None;
-                // With no document open the expanded All tools view covers Home itself, so no
-                // other tab comes forward to put it away.
-                self.all_tools_full = false;
-            }
+            ("home", _) => self.active = None,
             ("dialog", _) => {
                 self.dialog = match value {
                     "properties" => Some(Dialog::Properties(PropsTab::Description)),
@@ -113,9 +89,10 @@ impl PdfCraftApp {
                     "split" => Some(Dialog::Split),
                     "protect" => Some(Dialog::Protect),
                     "page-boxes" => Some(Dialog::PageBoxes),
-                    "header-footer" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::HeaderFooter)),
-                    "watermark" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Watermark)),
-                    "background" => Some(Dialog::Marks(pdfcraft_engine::MarkKind::Background)),
+                    "split-spreads" => Some(Dialog::SplitSpreads),
+                    "header-footer" => Some(Dialog::Marks(pidf_engine::MarkKind::HeaderFooter)),
+                    "watermark" => Some(Dialog::Marks(pidf_engine::MarkKind::Watermark)),
+                    "background" => Some(Dialog::Marks(pidf_engine::MarkKind::Background)),
                     "printer-marks" => Some(Dialog::PrinterMarks),
                     "export-image" => Some(Dialog::Export(export_ui::ExportKind::Image)),
                     "word-count" => Some(Dialog::WordCount),
@@ -163,11 +140,6 @@ impl PdfCraftApp {
                 }
                 dialogs::discard_inactive_password_drafts(self);
             }
-            ("tools", _) if value == "full" => self.expand_all_tools(),
-            ("tools", _) => {
-                self.all_tools_full = false;
-                self.all_tools_expanded = value != "collapsed";
-            }
             ("palette", _) => {
                 self.palette_open = true;
                 self.palette_query = value.to_string();
@@ -190,6 +162,20 @@ impl PdfCraftApp {
                     _ => return Err("page-gaps must be on or off".into()),
                 };
                 self.set_active_page_gaps(show);
+            }
+            ("full-screen-escape", _) => {
+                self.full_screen_escape_exits = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("full-screen-escape must be on or off".into()),
+                };
+            }
+            ("full-screen-fill", _) => {
+                self.view_defaults.full_screen_fill = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("full-screen-fill must be on or off".into()),
+                };
             }
             ("default-page-gaps", _) => {
                 self.view_defaults.show_page_gaps = match value {
@@ -231,6 +217,22 @@ impl PdfCraftApp {
                 self.view_defaults =
                     self.view_defaults.with_zoom(value).ok_or("default-zoom must be fit-width, fit-page or a percentage from 8 to 6400")?;
             }
+            // Documents and view ▸ Show reference previews when the pointer rests on a link.
+            ("link-preview-hover", _) => {
+                self.link_preview_hover = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("link-preview-hover must be on or off".into()),
+                };
+            }
+            // Documents and view ▸ Preview references the text names without a link.
+            ("inferred-previews", _) => {
+                self.inferred_previews = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("inferred-previews must be on or off".into()),
+                };
+            }
             ("always-default-view", _) => {
                 self.always_default_view = match value {
                     "on" => true,
@@ -251,6 +253,23 @@ impl PdfCraftApp {
                     "right" => side_panels::ToolsSide::Right,
                     _ => return Err("rail-side must be left or right".into()),
                 }
+            }
+            // Widths in points, kept within what each pane allows (as dragging its edge does).
+            ("tools-width" | "side-width", _) => {
+                let pane = if key == "tools-width" { side_panels::Pane::Tools } else { side_panels::Pane::Side };
+                let width = value.trim().parse::<f32>().ok().filter(|w| w.is_finite()).ok_or_else(|| format!("{key} must be a number of points"))?;
+                self.side_panels.set_width(pane, width);
+            }
+            // A theme file over Light or Dark (`app/customize.rs`); an empty value goes back to the
+            // built-in theme. The file is read as data only.
+            ("theme-file", _) => {
+                let path = value.trim();
+                self.set_theme_file((!path.is_empty()).then(|| std::path::Path::new(path)))?;
+            }
+            // A layout preset: a preset file's path, or the name of one saved in Preferences.
+            ("preset", _) => {
+                let preset = self.find_preset(value.trim())?;
+                self.apply_preset(&preset)?;
             }
             ("organize", Some(v)) => {
                 if value == "off" {
@@ -329,6 +348,7 @@ impl PdfCraftApp {
                     "marquee-zoom" => QuickTool::MarqueeZoom,
                     "snapshot" => QuickTool::Snapshot,
                     "column-select" => QuickTool::ColumnSelect,
+                    "recognize-area" => QuickTool::RecognizeArea,
                     "certify" => QuickTool::SignArea { certify: true },
                     custom if custom.starts_with("custom-stamp-") => {
                         let i: usize = custom[13..].parse().map_err(|_| format!("bad stamp {custom}"))?;
@@ -338,7 +358,7 @@ impl PdfCraftApp {
                         QuickTool::CustomStamp(i)
                     }
                     stamp if stamp.starts_with("stamp-") => QuickTool::Stamp(
-                        pdfcraft_engine::StampKind::ALL
+                        pidf_engine::StampKind::ALL
                             .into_iter()
                             .find(|k| k.name().trim_start_matches("PC").eq_ignore_ascii_case(&stamp[6..]))
                             .ok_or_else(|| format!("unknown stamp {stamp}"))?,
@@ -383,6 +403,48 @@ impl PdfCraftApp {
                 };
             }
             ("ui-scale", _) => self.ui_scale = ui_scale::parse(value)?,
+            // View ▸ Dark mode for documents, and its gamma (Preferences ▸ Reading colours).
+            ("dark-mode", _) => {
+                let on = match value {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err("dark-mode must be on or off".into()),
+                };
+                self.set_dark_documents(on);
+            }
+            ("dark-gamma", _) => {
+                let (lo, hi) = (pidf_render::DARK_GAMMA_RANGE.0, pidf_render::DARK_GAMMA_RANGE.1);
+                let gamma = value.parse::<f64>().ok().filter(|g| g.is_finite() && (f64::from(lo) / 100.0..=f64::from(hi) / 100.0).contains(g));
+                let gamma =
+                    gamma.ok_or_else(|| format!("dark-gamma must be a number from {} to {}", f64::from(lo) / 100.0, f64::from(hi) / 100.0))?;
+                // Within 0.5..=2.5 by the filter, so hundredths fit a u16.
+                self.set_dark_gamma((gamma * 100.0).round() as u16);
+            }
+            // Appearance ▸ Interface font: inter, ubuntu, biz-udp-gothic, jetbrains-mono, hack.
+            ("ui-font", _) => {
+                let names = || {
+                    crate::theme::UiFont::offered()
+                        .iter()
+                        .map(|f| serde_json::to_value(f).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                self.ui_font = serde_json::from_value::<crate::theme::UiFont>(serde_json::Value::String(value.to_owned()))
+                    .ok()
+                    .filter(|f| f.available())
+                    .ok_or_else(|| format!("ui-font must be one of {}", names()))?;
+            }
+            // Appearance ▸ Interface text size and Documents and view ▸ Reference preview size, in percent.
+            ("text-size" | "link-preview-size", _) => {
+                let sizes: &[u16] = if key == "text-size" { &crate::theme::TEXT_SIZES } else { &crate::canvas::link_peek::PREVIEW_SIZES };
+                let n = value.trim_end_matches('%').parse::<u16>().ok().filter(|n| sizes.contains(n));
+                let n = n.ok_or_else(|| format!("{key} must be one of {}", sizes.iter().map(|n| format!("{n}%")).collect::<Vec<_>>().join(", ")))?;
+                if key == "text-size" {
+                    self.text_size = n;
+                } else {
+                    self.link_preview_size = n;
+                }
+            }
             // `--secured-notice false`: no notice above the pages that a document is secured.
             ("secured-notice", _) => {
                 self.show_secured_notice = match value {

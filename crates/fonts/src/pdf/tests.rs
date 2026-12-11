@@ -1,4 +1,4 @@
-use pdfcraft_cos::{Dict, Document, Object, Stream};
+use pidf_cos::{Dict, Document, Object, Stream};
 
 use super::*;
 
@@ -118,7 +118,7 @@ fn behind_parms_by_reference(doc: &mut Document, data: &[u8]) -> Object {
 
 #[test]
 fn embedded_editor_fonts_are_validated_without_installing_or_exporting() {
-    use pdfcraft_cos::Stream;
+    use pidf_cos::Stream;
     let mut doc = Document::new_empty();
     let bytes = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
     let program = doc.add(Object::Stream(Stream::flate(Dict::new(), bytes)));
@@ -140,7 +140,7 @@ fn embedded_editor_fonts_are_validated_without_installing_or_exporting() {
 /// directly or by reference.
 #[test]
 fn a_font_without_widths_measures_with_its_embedded_program() {
-    use pdfcraft_cos::Stream;
+    use pidf_cos::Stream;
     use skrifa::MetadataProvider as _;
     let bytes = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
     let face = skrifa::FontRef::new(bytes).unwrap();
@@ -1557,7 +1557,7 @@ fn cmap_tokens_need_no_space_between_them() {
     let mut got: Vec<_> = map.iter().map(|(c, u)| (*c, u.as_str())).collect();
     got.sort_unstable();
     assert_eq!(got, [(3, " "), (0x10, "é"), (0x24, "A"), (0x25, "B"), (0x26, "C"), (0x30, "H"), (0x31, "i")]);
-    let (spaces, cids) = parse_cmap(b"1 begincodespacerange<00><FF>endcodespacerange 1 begincidrange<20><7E>1 endcidrange");
+    let (spaces, cids, _) = parse_cmap(b"1 begincodespacerange<00><FF>endcodespacerange 1 begincidrange<20><7E>1 endcidrange");
     assert_eq!(spaces, [(1, vec![0], vec![0xff])]);
     assert_eq!(cids, [(0x20, 0x7e, 1)]);
 }
@@ -1824,6 +1824,16 @@ fn low_codes_resolve_to_the_covering_range() {
 }
 
 #[test]
+fn codespaces_are_deduplicated_and_at_most_four_bytes() {
+    let cmap = "3 begincodespacerange <00> <7F> <00> <7F> <0000000000> <FFFFFFFFFF> endcodespacerange";
+    let (spaces, ..) = parse_cmap(cmap.as_bytes());
+    assert_eq!(spaces, vec![(1, vec![0x00], vec![0x7F])]);
+    let many: String = (0..2000).map(|_| "<0000> <FFFF>\n").collect();
+    let (spaces, ..) = parse_cmap(format!("2000 begincodespacerange\n{many}endcodespacerange").as_bytes());
+    assert_eq!(spaces.len(), 1);
+}
+
+#[test]
 fn base_font_name_matches_the_metrics_name() {
     let doc = Document::new_empty();
     let mut f = Dict::new();
@@ -2028,7 +2038,7 @@ fn the_symbolic_readings_of_a_program_are_paid_for() {
 /// A Type 0 font over Inter's program without its `cmap`, Identity-H, whose `/CIDToGIDMap` sends
 /// CID 17 to Inter's Ω and whose ToUnicode says code 17 is Ω; also the program object, the
 /// program, Ω's glyph and what the ToUnicode and the map decode to.
-fn cmapless_composite(doc: &mut Document) -> (Dict, pdfcraft_cos::ObjRef, Vec<u8>, skrifa::GlyphId, [usize; 2]) {
+fn cmapless_composite(doc: &mut Document) -> (Dict, pidf_cos::ObjRef, Vec<u8>, skrifa::GlyphId, [usize; 2]) {
     use skrifa::{MetadataProvider as _, raw::TableProvider as _};
     let original = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
     let expected = skrifa::FontRef::new(original).unwrap().charmap().map('Ω').unwrap();
@@ -2040,17 +2050,17 @@ fn cmapless_composite(doc: &mut Document) -> (Dict, pdfcraft_cos::ObjRef, Vec<u8
         subset[12 + index * 16..28 + index * 16].copy_from_slice(record);
     }
     assert!(skrifa::FontRef::new(&subset).unwrap().cmap().is_err());
-    let program = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), &subset)));
+    let program = doc.add(Object::Stream(pidf_cos::Stream::flate(Dict::new(), &subset)));
     let mut descriptor = Dict::new();
     descriptor.set(b"FontFile2".to_vec(), Object::Ref(program));
     let mut gids = vec![0; 36];
     gids[34..36].copy_from_slice(&(expected.to_u32() as u16).to_be_bytes());
-    let gids = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), &gids)));
+    let gids = doc.add(Object::Stream(pidf_cos::Stream::flate(Dict::new(), &gids)));
     let mut descendant = Dict::new();
     descendant.set(b"FontDescriptor".to_vec(), Object::Dict(descriptor));
     descendant.set(b"CIDToGIDMap".to_vec(), Object::Ref(gids));
     let cmap = b"1 beginbfchar <0011> <03a9> endbfchar";
-    let unicode = doc.add(Object::Stream(pdfcraft_cos::Stream::flate(Dict::new(), cmap)));
+    let unicode = doc.add(Object::Stream(pidf_cos::Stream::flate(Dict::new(), cmap)));
     let source = font(
         doc,
         vec![
@@ -2145,4 +2155,13 @@ fn a_full_cid_map_rebuilds_a_composite_subsets_cmap_behind_two_filters() {
     source.set(b"DescendantFonts".to_vec(), Object::Array(descendants));
     let editor = embedded_sfnt(&doc, &source).expect("the map behind two filters is read");
     assert_eq!(skrifa::FontRef::new(&editor).unwrap().charmap().map('Ω'), Some(expected));
+}
+
+/// A codespace range of five bytes, or one whose ends differ in length, can't be kept and is said
+/// to be dropped; a repeated range is not a loss.
+#[test]
+fn a_dropped_codespace_range_is_reported() {
+    assert!(parse_cmap(b"1 begincodespacerange <0000000000> <FFFFFFFFFF> endcodespacerange").2);
+    assert!(parse_cmap(b"1 begincodespacerange <00> <FFFF> endcodespacerange").2);
+    assert!(!parse_cmap(b"2 begincodespacerange <0000> <FFFF> <0000> <FFFF> endcodespacerange").2);
 }

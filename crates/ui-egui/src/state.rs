@@ -77,7 +77,7 @@ pub enum QuickTool {
     /// Edit a PDF ▸ Edit text: click a line of existing text to edit it.
     EditText,
     /// Add a stamp: click to place this stamp.
-    Stamp(pdfcraft_engine::StampKind),
+    Stamp(pidf_engine::StampKind),
     /// A custom stamp from the library (its index).
     CustomStamp(usize),
     /// Edit a PDF ▸ Link: draw link areas, select and edit links.
@@ -93,6 +93,9 @@ pub enum QuickTool {
     /// Edit ▸ Column Select: drag a rectangle to select only the text inside it (#740). The
     /// Select tool does the same while Alt/Option is held at the start of a drag.
     ColumnSelect,
+    /// Edit ▸ Recognize text in area: drag a rectangle over a scan to copy the words recognised in
+    /// it.
+    RecognizeArea,
 }
 
 /// A file dropped on a page grid: its name, and its bytes or, for a file on disk, the path they are
@@ -123,8 +126,10 @@ pub enum Dialog {
     BookmarksFromTextStyles,
     /// Set Page Boxes (crop, trim, bleed, art, media).
     PageBoxes,
+    /// Organize ▸ Split two-page spreads.
+    SplitSpreads,
     /// Add / Update Header and Footer, Watermark, Background.
-    Marks(pdfcraft_engine::MarkKind),
+    Marks(pidf_engine::MarkKind),
     /// Export a PDF ▸ Image / Text.
     Export(export_ui::ExportKind),
     /// Fill & Sign ▸ Create signature (the drawing pad).
@@ -240,8 +245,8 @@ pub struct PagePropsDraft {
     pub doc: DocId,
     pub generation: u64,
     pub pages: Vec<usize>,
-    pub before: Option<pdfcraft_engine::TabOrder>,
-    pub tab_order: Option<pdfcraft_engine::TabOrder>,
+    pub before: Option<pidf_engine::TabOrder>,
+    pub tab_order: Option<pidf_engine::TabOrder>,
 }
 
 /// Copied comments: their XFDF (each with its replies), for `Edit::PasteComments`.
@@ -265,21 +270,23 @@ pub struct PageClip {
 /// One page of a whole-document copy: its text as read for display, to read, or not to try
 /// (reading it failed before).
 pub(crate) enum CopyPage {
-    Read(std::sync::Arc<pdfcraft_render::PageText>),
+    Read(std::sync::Arc<pidf_render::PageText>),
     ToRead,
     Skip,
 }
 
 /// What a whole-document copy needs, taken from the view on the UI thread: each page's text
-/// layer as far as it was read, and the document to read the others from.
+/// layer as far as it was read, and the document to read the others from. A copy of a text
+/// selection across pages whose pages are not all read yet is one too, limited to its `span`.
 pub(crate) struct DocumentCopyJob {
     pub(crate) pages: Vec<CopyPage>,
+    span: Option<crate::canvas::TextSpan>,
     bytes: std::sync::Arc<Vec<u8>>,
     password: Option<std::sync::Arc<str>>,
 }
 
 impl DocumentCopyJob {
-    pub(crate) fn of(v: &DocView, doc: &pdfcraft_engine::Document) -> DocumentCopyJob {
+    pub(crate) fn of(v: &DocView, doc: &pidf_engine::Document) -> DocumentCopyJob {
         let pages = (0..v.page_count())
             .map(|p| match v.texts.get(&p) {
                 Some(t) => CopyPage::Read(t.clone()),
@@ -287,14 +294,27 @@ impl DocumentCopyJob {
                 None => CopyPage::ToRead,
             })
             .collect();
-        DocumentCopyJob { pages, bytes: doc.bytes.clone(), password: doc.password.as_deref().map(std::sync::Arc::from) }
+        DocumentCopyJob { pages, span: None, bytes: doc.bytes.clone(), password: doc.password.as_deref().map(std::sync::Arc::from) }
+    }
+
+    /// A copy of the reading-order text `span` covers: its pages as [`Self::of`] takes them, every
+    /// other page skipped.
+    pub(crate) fn of_selection(v: &DocView, doc: &pidf_engine::Document, span: crate::canvas::TextSpan) -> DocumentCopyJob {
+        let mut job = DocumentCopyJob::of(v, doc);
+        for (page, p) in job.pages.iter_mut().enumerate() {
+            if page < span.start.0 || page > span.end.0 {
+                *p = CopyPage::Skip;
+            }
+        }
+        job.span = Some(span);
+        job
     }
 
     /// The document's text in page order, a page per line run. Each page read here is let go
     /// once its text is taken, so a large document never holds every page's text layer at once.
     /// `None` when `cancel` was set.
     pub(crate) fn text(self, cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
-        let mut renderer: Option<pdfcraft_render::PageRenderer> = None;
+        let mut renderer: Option<pidf_render::PageRenderer> = None;
         let mut out = String::new();
         let mut push = |text: String| {
             if !text.is_empty() {
@@ -304,27 +324,27 @@ impl DocumentCopyJob {
                 out.push_str(&text);
             }
         };
+        // The glyphs taken from `page`: all of them, or the part a selection covers.
+        let span = self.span;
+        let part = |page: usize, t: &pidf_render::PageText| match span {
+            Some(span) => span.on(page, t.glyphs.len()).map(|r| t.text_of(r)).unwrap_or_default(),
+            None => t.text_of(0..t.glyphs.len()),
+        };
         for (page, p) in self.pages.into_iter().enumerate() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return None;
             }
             match p {
-                CopyPage::Read(t) => push(t.text_of(0..t.glyphs.len())),
+                CopyPage::Read(t) => push(part(page, &t)),
                 CopyPage::ToRead => {
                     let r = renderer.get_or_insert_with(|| {
-                        let config = pdfcraft_render::RenderConfig { password: self.password.clone(), ..Default::default() };
-                        pdfcraft_render::PageRenderer::new(self.bytes.clone(), config)
+                        let config = pidf_render::RenderConfig { password: self.password.clone(), ..Default::default() };
+                        pidf_render::PageRenderer::new(self.bytes.clone(), config)
                     });
-                    let req = pdfcraft_render::RenderRequest {
-                        page,
-                        kind: pdfcraft_render::RequestKind::Text,
-                        tile: None,
-                        scale: 1.0,
-                        tag: 0,
-                        preview: false,
-                    };
+                    let req =
+                        pidf_render::RenderRequest { page, kind: pidf_render::RequestKind::Text, tile: None, scale: 1.0, tag: 0, preview: false };
                     if let Some(t) = r.render(req).text {
-                        push(t.text_of(0..t.glyphs.len()));
+                        push(part(page, &t));
                     }
                 }
                 CopyPage::Skip => {}
@@ -351,7 +371,7 @@ pub struct PasswordPrompt {
     /// the document is unlocked.
     pub(crate) then: Option<&'static str>,
     /// A link destination to apply after the linked PDF is unlocked.
-    pub(crate) after_open: Option<pdfcraft_render::RemoteDestination>,
+    pub(crate) after_open: Option<pidf_render::RemoteDestination>,
     /// A launch-time display override, applied only after this PDF is unlocked.
     pub(crate) display_override: Option<(canvas::PageLayout, bool)>,
 }
@@ -370,7 +390,7 @@ pub(crate) struct OpenRequest {
     pub(crate) input: open_worker::Input,
     pub(crate) password: Option<zeroize::Zeroizing<String>>,
     pub(crate) activate: bool,
-    pub(crate) after_open: Option<pdfcraft_render::RemoteDestination>,
+    pub(crate) after_open: Option<pidf_render::RemoteDestination>,
     pub(crate) recovered: Option<RecoveryMeta>,
     pub(crate) then: Option<&'static str>,
 }
@@ -394,7 +414,7 @@ impl Drop for UnlockPrompt {
 
 impl UnlockPrompt {
     /// Ask for document `doc`'s permissions password, then run command `then`, if any.
-    pub(crate) fn new(doc: &pdfcraft_engine::Document, then: Option<&'static str>) -> Self {
+    pub(crate) fn new(doc: &pidf_engine::Document, then: Option<&'static str>) -> Self {
         Self { doc: doc.id, name: doc.name.clone(), input: String::new(), error: None, then }
     }
 }
@@ -445,7 +465,7 @@ pub struct PendingLink {
 pub struct PendingRemoteLink {
     pub source: DocId,
     pub path: std::path::PathBuf,
-    pub destination: pdfcraft_render::RemoteDestination,
+    pub destination: pidf_render::RemoteDestination,
 }
 
 /// Settings for the Number pages dialog.
@@ -453,12 +473,12 @@ pub struct PendingRemoteLink {
 pub struct NumberDraft {
     pub from: usize,
     pub to: usize,
-    pub style: pdfcraft_engine::LabelStyle,
+    pub style: pidf_engine::LabelStyle,
     pub prefix: String,
     pub start: u32,
 }
 
-/// What [`PdfCraftApp::open_path`] did: opened the file in a new tab, focused the tab already
+/// What [`PiDFApp::open_path`] did: opened the file in a new tab, focused the tab already
 /// showing it, handed it to the background open worker, or failed. Failures tell the user
 /// through a toast; this is the programmatic contract for callers that must know (the control
 /// channel, tools that wait for a file) (#1620).

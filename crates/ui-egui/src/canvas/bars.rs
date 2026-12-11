@@ -1,4 +1,4 @@
-use super::{Color32, CornerRadius, DocInfo, DocView, PdfCraftApp, Pos2, Rect, Sense, SnapshotKind, Stroke, Tokens, icons, vec2};
+use super::{Color32, CornerRadius, DocInfo, DocView, Pos2, Rect, Sense, SnapshotKind, Stroke, Tokens, icons, vec2};
 
 /// Whether `p` lies in the bottom-left quadrant of `area`, where the page size shows (#1855).
 pub(super) fn in_size_hint_zone(area: Rect, p: Pos2) -> bool {
@@ -63,11 +63,11 @@ pub(super) enum Notice {
 /// The notice bar above the pages: a file changed on disk first, then what a historical
 /// snapshot is, then pages cut at the renderer's limits, then the offer to lock a signature just
 /// placed, then the signature status bar, a form's scripts having been turned off, security,
-/// forms and warnings.
+/// forms and warnings. None in full screen.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn notices(
     view: &mut DocView,
-    doc: &pdfcraft_engine::Document,
+    doc: &pidf_engine::Document,
     secured: bool,
     repaired: bool,
     lock_offer: bool,
@@ -75,6 +75,11 @@ pub(super) fn notices(
     ui: &mut egui::Ui,
     t: &Tokens,
 ) -> Option<Notice> {
+    // Full screen shows the page and nothing else (#1459), so the notice bar above the pages waits
+    // until it is left; filling the screen, a bar would push the page past its bottom (#576).
+    if view.presentation.is_some() {
+        return None;
+    }
     let info = &doc.info;
     let xfa = doc.xfa.as_ref();
     // The file changed on disk while this document has unsaved changes (#431): ask before
@@ -131,6 +136,11 @@ pub(super) fn notices(
     if view.cut_pages.iter().any(|p| !view.cut_notice_dismissed.contains(p)) {
         cut_pages_bar(view, ui, t);
     }
+    // A page with any other render warning is named too (#4340), so a fallback colour or a
+    // missing image isn't mistaken for the page's real appearance.
+    if view.warned_pages.keys().any(|p| !view.warn_notice_dismissed.contains(p)) {
+        warned_pages_bar(view, ui, t);
+    }
     // A signature just placed with Fill & Sign is a comment others can move (#2149): offer to
     // lock it into the page now. `lock_offer` is false for a digitally signed document.
     if lock_offer && !view.lock_offer_dismissed {
@@ -185,19 +195,19 @@ pub(super) fn notices(
             text.push('.');
         }
         Some(("text-cursor-input", text, true))
-    } else if info.xfa == Some(pdfcraft_render::Xfa::Dynamic) {
+    } else if info.xfa == Some(pidf_render::Xfa::Dynamic) {
         Some((
             "triangle-alert",
-            tl!("This is a dynamic XFA form, which PdfCraft can't display yet. What you see is the file's placeholder page.").to_string(),
+            tl!("This is a dynamic XFA form, which PiDF can't display yet. What you see is the file's placeholder page.").to_string(),
             false,
         ))
-    } else if info.xfa == Some(pdfcraft_render::Xfa::Static) {
+    } else if info.xfa == Some(pidf_render::Xfa::Static) {
         Some((
             "text-cursor-input",
             tl!("XFA form: its fields and its XFA data are kept in step, so other viewers show what you fill in.").to_string(),
             true,
         ))
-    } else if info.fields.iter().any(|f| f.kind != pdfcraft_render::FieldKind::PushButton) {
+    } else if info.fields.iter().any(|f| f.kind != pidf_render::FieldKind::PushButton) {
         // Push buttons alone (LaTeX `animate` frames, navigation buttons) leave nothing to fill in.
         Some((
             "text-cursor-input",
@@ -277,13 +287,13 @@ fn cut_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
     let n = view.cut_pages.len();
     let text = if n == 1 {
         crate::i18n::fmt(
-            tl!("Page {page} holds more content than PdfCraft can read: part of it isn't drawn, and only part of its text can be found or copied."),
+            tl!("Page {page} holds more content than PiDF can read: part of it isn't drawn, and only part of its text can be found or copied."),
             &[("page", &page)],
         )
     } else {
         crate::i18n::fmt(
             tl!(
-                "{n} pages hold more content than PdfCraft can read, page {page} first: parts of them aren't drawn, and only part of their text can be found or copied."
+                "{n} pages hold more content than PiDF can read, page {page} first: parts of them aren't drawn, and only part of their text can be found or copied."
             ),
             &[("n", &n.to_string()), ("page", &page)],
         )
@@ -294,6 +304,47 @@ fn cut_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
     });
     if dismiss {
         view.cut_notice_dismissed.extend(view.cut_pages.iter().copied());
+    }
+}
+
+/// The bar naming pages with a render warning other than content truncation (#4340): a colour
+/// painted in a fallback colour, a malformed indexed image, or a Type 3 font spaced by its own
+/// procedures. Dismissing it covers the pages warned so far; a page warned later shows it again.
+fn warned_pages_bar(view: &mut DocView, ui: &mut egui::Ui, t: &Tokens) {
+    let Some((&first, kinds)) = view.warned_pages.iter().find(|(p, _)| !view.warn_notice_dismissed.contains(*p)) else { return };
+    let page = first.saturating_add(1).to_string();
+    let what = kinds
+        .iter()
+        .map(|kind| match kind {
+            pidf_render::RenderWarning::ColourFallback => {
+                tl!("a colour couldn't be computed, so part of the page is painted in a fallback colour")
+            }
+            pidf_render::RenderWarning::MalformedIndexedImage => {
+                tl!("an image's colour table is malformed, so it may be drawn wrongly or not at all")
+            }
+            pidf_render::RenderWarning::Type3WidthsMissing => {
+                tl!("a Type 3 font has no widths, so its glyphs are spaced by their procedures")
+            }
+            // Content truncation has its own bar above, which also covers search and copy.
+            pidf_render::RenderWarning::ContentTruncated => tl!("part of the content isn't drawn"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let n = view.warned_pages.len();
+    let text = if n == 1 {
+        crate::i18n::fmt(tl!("Page {page}: {what}."), &[("page", &page), ("what", &what)])
+    } else {
+        crate::i18n::fmt(
+            tl!("{n} pages have render warnings, page {page} first: {what}."),
+            &[("n", &n.to_string()), ("page", &page), ("what", &what)],
+        )
+    };
+    let mut dismiss = false;
+    notice_bar(ui, t, "triangle-alert", t.accent_text, text, |ui| {
+        dismiss = icons::button(ui, "x", 22.0, false, tl!("Dismiss")).clicked();
+    });
+    if dismiss {
+        view.warn_notice_dismissed.extend(view.warned_pages.keys().copied());
     }
 }
 
@@ -309,7 +360,7 @@ fn notice_bar(ui: &mut egui::Ui, t: &Tokens, icon: &str, icon_color: Color32, te
     /// Content width below which the buttons stack under the message.
     const STACK_BELOW: f32 = 200.0;
     /// Content width under which stacking is not tried: the message would wrap to a column of a
-    /// few characters, thousands of points tall, and push the hotbar off the screen. Such a width
+    /// few characters, thousands of points tall, and push the pages off the screen. Such a width
     /// is below the smallest supported window, so the single row stays as it was.
     const STACK_ABOVE: f32 = 100.0;
     egui::Frame::NONE.fill(t.accent_soft).inner_margin(egui::Margin::symmetric(14, 7)).show(ui, |ui| {
@@ -347,59 +398,4 @@ fn notice_bar(ui: &mut egui::Ui, t: &Tokens, icon: &str, icon_color: Color32, te
             });
         });
     });
-}
-
-/// The bar's narrowest form: one 32 pt button, 6 pt margins and a 1 pt border each side.
-pub(crate) const QUICK_BAR_WIDTH: f32 = 46.0;
-pub(crate) const QUICK_BAR_EDGE: f32 = 14.0;
-
-/// How far from the side panel the quick-action bar stands, given the width of the margin between
-/// the panel and the page and the bar's own width: centred in the margin when it holds the bar,
-/// else 14 pt in (a page filling the width). With no page on screen the caller passes a margin of 0,
-/// which is 14 pt too.
-pub(crate) fn quick_bar_offset(margin: f32, width: f32) -> f32 {
-    // shortcut: centred in at most 100 pt of margin, so a wide margin keeps the bar by the panel.
-    // `f32::min` returns the other operand for NaN, which would pass the fit check below.
-    let margin = if margin.is_nan() { 0.0 } else { margin.min(100.0) };
-    if margin >= width + 2.0 * 8.0 { (margin - width) / 2.0 } else { QUICK_BAR_EDGE }
-}
-
-/// The unified quick-action bar and hotbar in the margin or docked to an edge.
-pub(super) fn quick_bar(app: &mut PdfCraftApp, area: Rect, page_left: Option<f32>, ui: &mut egui::Ui) {
-    crate::hotbar::show(app, area, page_left, ui);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::quick_bar_offset;
-
-    #[test]
-    fn the_quick_bar_centres_in_the_margin_that_holds_it() {
-        assert_eq!(quick_bar_offset(72.0, 46.0), 13.0);
-        assert_eq!(quick_bar_offset(62.0, 46.0), 8.0);
-        // A wide margin centres in its first 100 pt, not all of it.
-        assert_eq!(quick_bar_offset(400.0, 46.0), 27.0);
-    }
-
-    #[test]
-    fn the_margin_that_just_holds_the_bar_centres_and_a_point_less_does_not() {
-        // 46 pt of bar and 8 pt to spare each side: 62 pt.
-        assert_eq!(quick_bar_offset(62.0, 46.0), 8.0);
-        assert_eq!(quick_bar_offset(61.0, 46.0), 14.0);
-        assert_eq!(quick_bar_offset(1000.0, 46.0), 27.0);
-    }
-
-    #[test]
-    fn a_wider_quick_bar_centres_by_its_own_width_and_needs_a_wider_margin() {
-        // A 70 pt bar centres by that, and 72 pt no longer holds it.
-        assert_eq!(quick_bar_offset(120.0, 70.0), 15.0);
-        assert_eq!(quick_bar_offset(72.0, 70.0), 14.0);
-    }
-
-    #[test]
-    fn the_quick_bar_keeps_14_pt_in_when_the_margin_cannot_hold_it() {
-        for margin in [61.9, 30.0, 0.0, -50.0, f32::NEG_INFINITY, f32::NAN] {
-            assert_eq!(quick_bar_offset(margin, 46.0), 14.0, "{margin}");
-        }
-    }
 }

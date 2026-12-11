@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use pdfcraft_cos::Document;
-use pdfcraft_measure::snap::{self, Geometry, SnapOptions};
+use pidf_cos::Document;
+use pidf_measure::snap::{self, Geometry, SnapOptions};
 
 const CASES: usize = 1_000;
 const SEED: u64 = 1;

@@ -1,7 +1,7 @@
-use super::*;
+use super::{PiDFApp, QuickTool, RightPanel, canvas, comments, dialogs, object_ui, prepare};
 use crate::page_keys::PageKeys;
 
-impl PdfCraftApp {
+impl PiDFApp {
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::Key;
         // "Save changes?" is modal: its keys are its own (⌘D is Don't save there, not Document
@@ -17,7 +17,6 @@ impl PdfCraftApp {
             let covered = self.pending_link.is_some()
                 || self.pending_remote_link.is_some()
                 || self.pending_full_screen.is_some()
-                || self.updates.open
                 || self.dialog.is_some()
                 || self.unlock_prompt.is_some();
             if !covered && let Some(choice) = dialogs::save_prompt_key(ctx, &mut self.save_prompt_button) {
@@ -35,19 +34,41 @@ impl PdfCraftApp {
         {
             return;
         }
+        // Escape closes a link's preview before anything else it does on the pages.
+        let keys = self.page_keys;
+        if let Some(view) = self.active.and_then(|i| self.views.get_mut(i))
+            && view.link_peek.is_some()
+            && keys.take(ctx, Key::Escape)
+        {
+            // Closed, it stays closed while the pointer rests on its link.
+            if let Some(peek) = view.link_peek.take() {
+                view.link_hover.dismiss(peek.source());
+            }
+            return;
+        }
         // The in-window menu bar holds the keys while one of its menus is open or it has the
         // keyboard (Alt, F10); a command shortcut has left it already (`logic`) and runs. The
         // chords wait meanwhile: the registered commands', Select all and the view's.
         let chords = !craft_menu::bar::is_open(ctx) && !craft_menu::bar::is_focused(ctx);
         // The pages' own chords (Select all, the view's) don't reach pages something covers: the
-        // full-screen and update prompts, or the OCR Verify screen in their place (a dialog has
+        // full-screen prompt, or the OCR Verify screen in their place (a dialog has
         // returned above, and the palette holds the keyboard).
         let page_chords = !self.covers_pages();
         if chords {
             self.registry_shortcuts(ctx);
         }
-        // (Esc closes a Combine file shown large first.)
-        if self.full_screen && self.combine_tab.preview.is_none() && self.page_keys.pressed(ctx, Key::Escape) {
+        // Esc closes one thing at a time: a Combine file shown large, an open menu, or the camera,
+        // a selection or the find bar on the page go first, and full screen stays (#5302). With
+        // the Esc leaves full screen preference off, only ⌘L / Ctrl+L leaves it.
+        let page_takes_escape =
+            egui::Popup::is_any_open(ctx) || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.escape_closes_something());
+        if self.full_screen
+            && self.full_screen_escape_exits
+            && self.combine_tab.preview.is_none()
+            && !page_takes_escape
+            // Taken: the Esc that leaves full screen closes nothing on the page as well.
+            && self.page_keys.take(ctx, Key::Escape)
+        {
             self.set_full_screen(ctx, false);
         }
         if let Some(i) = self.active {
@@ -78,7 +99,7 @@ impl PdfCraftApp {
     }
 }
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// ⌘A selects all of the document or the page grid, unless a text field or overlay owns the
     /// keyboard.
     fn select_all_keys(&mut self, i: usize, ctx: &egui::Context) {
@@ -130,6 +151,12 @@ impl PdfCraftApp {
         if keys.pressed(ctx, Key::V) {
             self.quick_tool = QuickTool::Select;
             self.space_hand = None;
+        }
+        // Escape finishes Recognize text in area (and an area still being read), back to
+        // selecting; a rectangle being dragged is Escape's to cancel first.
+        if self.quick_tool == QuickTool::RecognizeArea && self.views[i].marquee.is_none() && keys.pressed(ctx, Key::Escape) {
+            self.quick_tool = QuickTool::Select;
+            self.cancel_area_ocr();
         }
         if keys.pressed(ctx, Key::H) {
             self.quick_tool = QuickTool::Hand;

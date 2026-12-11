@@ -1,14 +1,14 @@
 use super::*;
-use pdfcraft_engine::print::names as print_names;
+use pidf_engine::print::names as print_names;
 
-/// [`PdfCraftApp::date_text`] for callers that already borrow other parts of the app.
+/// [`PiDFApp::date_text`] for callers that already borrow other parts of the app.
 pub(crate) fn date_text(session: &Session, fmt: Option<&str>) -> Result<String, String> {
     let lang = session.date_language().unwrap_or(i18n::current().code());
     session.today_text(fmt, Some(lang))
 }
 
 /// Today in Preferences ▸ Date format for stamping into a PDF; refused when it has characters
-/// Fill & Sign can't write yet (see [`pdfcraft_engine::dates::unwritable`]).
+/// Fill & Sign can't write yet (see [`pidf_engine::dates::unwritable`]).
 pub(crate) fn date_text_for_pdf(session: &Session) -> Result<String, String> {
     let lang = session.date_language().unwrap_or(i18n::current().code());
     session.today_text_for_pdf(None, Some(lang))
@@ -36,13 +36,15 @@ fn rgb_triple(v: &serde_json::Value) -> Option<[f64; 3]> {
     Some(out)
 }
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// Sets the user's interface theme preference (Light, Dark, or System).
+    /// Choosing one goes back from a theme file to the built-in theme.
     pub fn set_theme_preference(&mut self, preference: ThemePreference) {
         self.theme_preference = preference;
+        self.theme_file = None;
         if let Some(ctx) = self.ctx.clone() {
             self.sync_theme(&ctx);
-            theme::apply(&ctx, self.theme);
+            self.apply_theme(&ctx);
         } else {
             self.theme = preference.resolve(None, ThemeKind::Light);
         }
@@ -51,13 +53,37 @@ impl PdfCraftApp {
     /// The app-wide reading-colours preference: sets it and applies it to every open document,
     /// not just the active one (Preferences ▸ Reading colours, Acrobat's Replace Document
     /// Colors). A document the change actually touches re-renders.
-    pub fn set_reading_colors(&mut self, colors: pdfcraft_render::ReadingColors) {
+    pub fn set_reading_colors(&mut self, colors: pidf_render::ReadingColors) {
         self.reading_colors = colors;
         for i in 0..self.views.len() {
             // Idempotent per document: the engine says whether anything changed.
             if self.session.set_reading_colors(self.views[i].id, colors) {
                 self.views[i].invalidate_content();
             }
+        }
+        if let Some(gamma) = colors.dark_gamma() {
+            self.dark_gamma = gamma;
+        }
+    }
+
+    /// Whether the documents are shown in the dark mode (View ▸ Dark mode for documents).
+    pub fn dark_documents(&self) -> bool {
+        self.reading_colors.dark_gamma().is_some()
+    }
+
+    /// Turn the documents' dark mode on, at the last gamma chosen, or off (back to the
+    /// documents' own colours).
+    pub fn set_dark_documents(&mut self, on: bool) {
+        self.set_reading_colors(if on { pidf_render::ReadingColors::dark(self.dark_gamma) } else { pidf_render::ReadingColors::default() });
+    }
+
+    /// Set the dark mode's gamma (hundredths, kept to its range); the documents re-render when
+    /// they are shown dark.
+    pub fn set_dark_gamma(&mut self, gamma: u16) {
+        self.dark_gamma = gamma.clamp(pidf_render::DARK_GAMMA_RANGE.0, pidf_render::DARK_GAMMA_RANGE.1);
+        if let Some(mut colors) = self.reading_colors.params.filter(|p| p.gamma.is_some()) {
+            colors.gamma = Some(self.dark_gamma);
+            self.set_reading_colors(pidf_render::ReadingColors { params: Some(colors) });
         }
     }
 
@@ -76,7 +102,7 @@ impl PdfCraftApp {
 
     /// Serialize the user's persistent state (recent files, theme). Local only.
     pub fn persist(&self) -> String {
-        let trusted: Vec<String> = self.session.trusted_certificates().iter().map(pdfcraft_engine::sign::x509::to_pem).collect();
+        let trusted: Vec<String> = self.session.trusted_certificates().iter().map(pidf_engine::sign::x509::to_pem).collect();
         // The Print dialog's choices that describe how this computer prints (#2001), named as
         // `doc_print` names them. Copies, pages, layout and orientation are one job's.
         let print = serde_json::json!({
@@ -110,13 +136,19 @@ impl PdfCraftApp {
             "default_mode": self.default_mode,
             "default_layout": canvas::display_token(self.view_defaults.layout, self.view_defaults.continuous),
             "default_zoom": self.view_defaults.zoom_name(),
-            "always_default_view": self.always_default_view,
+            "default_view_always": self.always_default_view,
             "highlight_fields": self.view_defaults.highlight_fields,
             "units": self.units,
             "language": self.language,
             "reading_colors": self.reading_colors,
+            "dark_gamma": self.dark_gamma,
             // Null follows the system's text scaling.
             "ui_scale": self.ui_scale,
+            "text_size": self.text_size,
+            "ui_font": self.ui_font,
+            "link_preview_size": self.link_preview_size,
+            "link_preview_hover": self.link_preview_hover,
+            "inferred_previews": self.inferred_previews,
             "flatten_fill_sign": self.flatten_fill_sign_on_save,
             "ask_to_lock_signatures": self.ask_to_lock_signatures,
             "fill_text_size": self.fill_text_size,
@@ -173,6 +205,8 @@ impl PdfCraftApp {
         v["default_page_gaps"] = serde_json::Value::Bool(self.view_defaults.show_page_gaps);
         v["recent_limit"] = serde_json::json!(self.recent_limit);
         v["fill_text_color"] = serde_json::json!(self.fill_text_color);
+        v["full_screen_fill"] = serde_json::Value::Bool(self.view_defaults.full_screen_fill);
+        v["full_screen_escape_exits"] = serde_json::Value::Bool(self.full_screen_escape_exits);
         v["redact_prefs"] = self.redact_defaults.to_json();
         v["pinned_tools"] = serde_json::json!(self.pinned_tools);
         // Set outside json! above, which is at serde_json's macro recursion limit.
@@ -180,10 +214,6 @@ impl PdfCraftApp {
         // The Print dialog's own paper sizes (print.page-setup).
         v["print_custom_papers"] = serde_json::json!(self.print_draft.custom_papers);
         v["show_page_edge_shadows"] = self.show_page_edge_shadows.into();
-        // Not `check_updates_at_start`: that key was an opt-in of its own, off unless chosen, and
-        // settings written then would turn this off unasked.
-        v["update_check_at_start"] = self.update_check_at_start.into();
-        v["hotbar"] = serde_json::to_value(&self.hotbar).unwrap_or_default();
         v["comment_tool_pinned"] = serde_json::Value::Bool(self.comment_prefs.pinned);
         v["show_secured_notice"] = serde_json::Value::Bool(self.show_secured_notice);
         v["text_links"] = serde_json::Value::Bool(self.text_links);
@@ -199,19 +229,14 @@ impl PdfCraftApp {
         v["print"] = print;
         // Each printer's paper, sizing and two-sided choice, the one printed to last first (#2001).
         v["print_printers"] = crate::print_ui::setups_to_json(&self.print_draft.setups);
+        // The theme file's path only (`app/customize.rs`); a path that isn't Unicode isn't kept.
+        v["theme_file"] = self.theme_file.as_ref().and_then(|f| f.path.to_str()).map_or(serde_json::Value::Null, Into::into);
         v.to_string()
     }
 
     /// Restore state written by `persist`. Unknown or malformed data is ignored.
     pub fn restore(&mut self, json: &str) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return };
-        if let Ok(mut bar) = serde_json::from_value::<crate::hotbar::Hotbar>(v["hotbar"].clone()) {
-            if v["hotbar"].get("placed").is_none() {
-                bar.adopt_legacy();
-            }
-            bar.normalize();
-            self.hotbar = bar;
-        }
         let panels = side_panels::restore(&v);
         self.side_panels = panels.panels;
         if let Some(open) = panels.tools_open {
@@ -247,6 +272,15 @@ impl PdfCraftApp {
         self.restore_view_prefs(&v);
         self.restore_comment_prefs(&v);
         self.restore_signature_prefs(&v);
+        // Last: restoring the theme preference goes back to the built-in theme. A theme file that
+        // doesn't load now is kept undrawn with its error, so fixing it brings it back.
+        if let Some(path) = v["theme_file"].as_str().filter(|p| !p.is_empty() && p.len() <= 4096) {
+            let file = crate::theme_file::ThemeFile::remembered(std::path::Path::new(path));
+            if let Some(theme) = &file.theme {
+                self.theme = theme::kind_of(theme.spec.base);
+            }
+            self.theme_file = Some(file);
+        }
     }
 
     /// The panels, combine view, zoom and recent files.
@@ -265,9 +299,6 @@ impl PdfCraftApp {
         if let Some(on) = v["reload_changed_files"].as_bool() {
             self.reload_changed_files = on;
         }
-        if let Some(on) = v["update_check_at_start"].as_bool() {
-            self.update_check_at_start = on;
-        }
         if let Some(on) = v["show_secured_notice"].as_bool() {
             self.show_secured_notice = on;
         }
@@ -280,7 +311,7 @@ impl PdfCraftApp {
             let mut tools = Vec::new();
             for item in items {
                 if let Some(id) = item.as_str()
-                    && pdfcraft_engine::catalog::group(id).is_some()
+                    && pidf_engine::catalog::group(id).is_some()
                     && !tools.iter().any(|t| t == id)
                 {
                     tools.push(id.to_string());
@@ -308,6 +339,19 @@ impl PdfCraftApp {
         }
     }
 
+    /// The page gaps and full screen's switches: fill the screen, and whether Esc leaves it.
+    fn restore_page_display_prefs(&mut self, v: &serde_json::Value) {
+        if let Some(show) = v["default_page_gaps"].as_bool() {
+            self.view_defaults.show_page_gaps = show;
+        }
+        if let Some(fill) = v["full_screen_fill"].as_bool() {
+            self.view_defaults.full_screen_fill = fill;
+        }
+        if let Some(exits) = v["full_screen_escape_exits"].as_bool() {
+            self.full_screen_escape_exits = exits;
+        }
+    }
+
     /// The Print dialog's papers, each printer's setup and the choices it keeps (#2001).
     fn restore_print_prefs(&mut self, v: &serde_json::Value) {
         // The Print dialog's own paper sizes; settings are untrusted, so each custom paper is
@@ -328,7 +372,7 @@ impl PdfCraftApp {
                 .iter()
                 .position(|(n, s)| n == name && saved_size.is_none_or(|sz| (s.0 - sz.0).abs() <= 1.0 && (s.1 - sz.1).abs() <= 1.0))
                 .or_else(|| {
-                    pdfcraft_engine::print::PAPERS.iter().position(|(canonical, s)| {
+                    pidf_engine::print::PAPERS.iter().position(|(canonical, s)| {
                         *canonical == name && saved_size.is_none_or(|sz| (s.0 - sz.0).abs() <= 1.0 && (s.1 - sz.1).abs() <= 1.0)
                     })
                 })
@@ -384,13 +428,14 @@ impl PdfCraftApp {
 
     /// Switches for reopening, window chrome and file watching.
     fn restore_behavior_prefs(&mut self, v: &serde_json::Value) {
-        if let Some(show) = v["default_page_gaps"].as_bool() {
-            self.view_defaults.show_page_gaps = show;
-        }
+        self.restore_page_display_prefs(v);
         if let Ok(units) = serde_json::from_value::<units::Unit>(v["units"].clone()) {
             self.units = units;
         }
-        if let Some(on) = v["always_default_view"].as_bool() {
+        // `always_default_view` was saved by versions where the switch was off by default, so
+        // its `false` is that old default, not a choice: only its `true` carries over. The
+        // switch is now saved as `default_view_always`, whose `false` is a choice.
+        if let Some(on) = v["default_view_always"].as_bool().or_else(|| v["always_default_view"].as_bool().filter(|on| *on)) {
             self.always_default_view = on;
         }
         self.restore_print_prefs(v);
@@ -432,7 +477,7 @@ impl PdfCraftApp {
         if let Some(width) = v["fill_text_border"].as_f64().and_then(fill_sign::valid_text_border) {
             self.fill_text_default.width = width;
         }
-        if let Some(shape) = v["fill_text_border_shape"].as_str().and_then(pdfcraft_engine::BorderShape::parse) {
+        if let Some(shape) = v["fill_text_border_shape"].as_str().and_then(pidf_engine::BorderShape::parse) {
             self.fill_text_default.shape = shape;
         }
         // `null` is a saved "the text's colour"; a missing or malformed one keeps the setting.
@@ -459,11 +504,26 @@ impl PdfCraftApp {
     fn restore_view_prefs(&mut self, v: &serde_json::Value) {
         // Settings are untrusted: an unreadable value (a colour that isn't three bytes, say)
         // fails to deserialize and keeps Off.
-        if let Ok(colors) = serde_json::from_value::<pdfcraft_render::ReadingColors>(v["reading_colors"].clone()) {
-            self.reading_colors = colors;
+        if let Ok(colors) = serde_json::from_value::<pidf_render::ReadingColors>(v["reading_colors"].clone()) {
+            self.reading_colors = colors.checked();
         }
+        // Settings are untrusted: a gamma out of range is kept to it.
+        self.dark_gamma = self.reading_colors.dark_gamma().unwrap_or_else(|| {
+            v["dark_gamma"].as_u64().map_or(pidf_render::DARK_GAMMA_DEFAULT, |g| {
+                u16::try_from(g).unwrap_or(u16::MAX).clamp(pidf_render::DARK_GAMMA_RANGE.0, pidf_render::DARK_GAMMA_RANGE.1)
+            })
+        });
         // Settings are untrusted: a size out of range follows the system instead.
         self.ui_scale = v["ui_scale"].as_f64().and_then(ui_scale::valid);
+        // Settings are untrusted: a size the menus don't offer keeps 100%.
+        let offered = |key: &str, sizes: &[u16]| v[key].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| sizes.contains(n)).unwrap_or(100);
+        self.text_size = offered("text_size", &theme::TEXT_SIZES);
+        // Settings are untrusted: an unknown face, or one this build lacks, is Inter.
+        self.ui_font = serde_json::from_value::<theme::UiFont>(v["ui_font"].clone()).ok().filter(|f| f.available()).unwrap_or_default();
+        self.link_preview_size = offered("link_preview_size", &crate::canvas::link_peek::PREVIEW_SIZES);
+        // Settings are untrusted: anything but a boolean keeps the default (on).
+        self.link_preview_hover = v["link_preview_hover"].as_bool().unwrap_or(true);
+        self.inferred_previews = v["inferred_previews"].as_bool().unwrap_or(true);
         // Settings are untrusted: an unusable pattern keeps the default.
         if let Some(f) = v["date_format"].as_str() {
             let _ = self.session.set_date_format(f);
@@ -525,7 +585,7 @@ impl PdfCraftApp {
                     }
                     None => {}
                 }
-                if let Some(shape) = e["border_shape"].as_str().and_then(pdfcraft_engine::BorderShape::parse) {
+                if let Some(shape) = e["border_shape"].as_str().and_then(pidf_engine::BorderShape::parse) {
                     self.comment_prefs.set_border_shape(tool, shape);
                 }
             }
@@ -569,7 +629,7 @@ impl PdfCraftApp {
             self.session.set_javascript(on);
         }
         if let Ok(pems) = serde_json::from_value::<Vec<String>>(v["trusted"].clone()) {
-            let certs = pems.iter().filter_map(|p| pdfcraft_engine::sign::x509::load_certificates(p.as_bytes()).ok()).flatten().collect();
+            let certs = pems.iter().filter_map(|p| pidf_engine::sign::x509::load_certificates(p.as_bytes()).ok()).flatten().collect();
             self.apply_trusted_certificates(certs);
         }
     }

@@ -57,8 +57,8 @@ fn grid_pages_are_centred_and_as_large_as_the_cell_allows() {
     }
 }
 
-fn signature(signed: bool, visible: bool, page: Option<usize>, rect: Option<[f64; 4]>) -> pdfcraft_engine::SignatureInfo {
-    pdfcraft_engine::SignatureInfo {
+fn signature(signed: bool, visible: bool, page: Option<usize>, rect: Option<[f64; 4]>) -> pidf_engine::SignatureInfo {
+    pidf_engine::SignatureInfo {
         field: "Signature1".into(),
         signed,
         page,
@@ -81,8 +81,8 @@ fn signature(signed: bool, visible: bool, page: Option<usize>, rect: Option<[f64
         algorithm: None,
         timestamp: false,
         timestamp_time: None,
-        status: pdfcraft_engine::SignatureStatus::Valid,
-        modification: pdfcraft_engine::sign::Modification::None,
+        status: pidf_engine::SignatureStatus::Valid,
+        modification: pidf_engine::sign::Modification::None,
         verdict_shown: false,
         details: Vec::new(),
     }
@@ -94,7 +94,7 @@ fn signature_states_change_with_a_verdict_or_what_draws_it() {
     let before = vec![shown.clone()];
     assert!(!signature_states_changed(&before, &before), "identical lists report no change");
     let mut invalid = shown.clone();
-    invalid.status = pdfcraft_engine::SignatureStatus::Invalid;
+    invalid.status = pidf_engine::SignatureStatus::Invalid;
     let mut drawn = shown.clone();
     drawn.verdict_shown = true;
     let mut other = shown.clone();
@@ -146,7 +146,7 @@ fn signature_badges_skip_rectangles_that_cannot_reach_the_screen() {
 fn signature_badges_keep_every_verdict_the_appearance_shows() {
     // Whether the redrawn layers are visible (not clipped or painted over) is not known, so a
     // valid verdict keeps its badge as well.
-    use pdfcraft_engine::SignatureStatus::{Invalid, Unknown, Valid};
+    use pidf_engine::SignatureStatus::{Invalid, Unknown, Valid};
     for status in [Valid, Unknown, Invalid] {
         let mut shown = signature(true, true, Some(0), Some([10.0, 10.0, 100.0, 50.0]));
         (shown.verdict_shown, shown.status) = (true, status);
@@ -179,8 +179,7 @@ fn the_verdict_mark_turns_with_the_page_and_the_view() {
     let rect = [100.0, 100.0, 300.0, 220.0];
     for page_turn in [0_u16, 90, 180, 270] {
         for view_turn in [0_u16, 90, 180, 270] {
-            let page =
-                pdfcraft_render::PageInfo { width: 612.0, height: 792.0, label: "1".into(), crop: [0.0, 0.0, 612.0, 792.0], rotation: page_turn };
+            let page = pidf_render::PageInfo { width: 612.0, height: 792.0, label: "1".into(), crop: [0.0, 0.0, 612.0, 792.0], rotation: page_turn };
             let info = DocInfo { pages: vec![page], ..Default::default() };
             let xf = PageXform { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 800.0)), rot: view_turn, pw: 612.0, ph: 792.0 };
             let widget = xf.user_rect(&info, 0, rect.map(|v: f64| v as f32));
@@ -321,7 +320,7 @@ fn rendered_rasters_become_texture_images_without_a_copy() {
 endstream endobj
 trailer << /Root 1 0 R >>
 %%EOF";
-    let mut r = pdfcraft_render::PageRenderer::new(Arc::new(pdf.to_vec()), Default::default());
+    let mut r = pidf_render::PageRenderer::new(Arc::new(pdf.to_vec()), Default::default());
     let out = r.render(RenderRequest { page: 0, kind: RequestKind::Pixels, tile: None, scale: 1.5, tag: 0, preview: false });
     assert!(out.error.is_none(), "{:?}", out.error);
     let size = [out.width as usize, out.height as usize];
@@ -368,9 +367,9 @@ fn grid_zoom_is_clamped_and_sharp_renders_tolerate_a_pinch() {
 }
 
 fn view(pages: usize, layout: PageLayout, continuous: bool) -> DocView {
-    let info = pdfcraft_render::DocInfo {
+    let info = pidf_render::DocInfo {
         pages: (0..pages)
-            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .map(|_| pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
             .collect(),
         ..Default::default()
     };
@@ -475,8 +474,8 @@ fn history_search_view() -> DocView {
     let mut v = view(5, PageLayout::Single, true);
     v.texts.insert(
         3,
-        pdfcraft_render::PageText {
-            glyphs: vec![pdfcraft_render::TextGlyph {
+        pidf_render::PageText {
+            glyphs: vec![pidf_render::TextGlyph {
                 text: "match".into(),
                 rect: [20.0, 260.0, 60.0, 280.0],
                 quad: [[20.0, 260.0], [60.0, 260.0], [60.0, 280.0], [20.0, 280.0]],
@@ -610,7 +609,7 @@ fn find_test_text(s: &str) -> PageText {
     PageText {
         glyphs: s
             .chars()
-            .map(|c| pdfcraft_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
+            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
             .collect(),
         line_of: s.chars().map(|_| 0).collect(),
         space_before: s.chars().map(|_| false).collect(),
@@ -619,14 +618,15 @@ fn find_test_text(s: &str) -> PageText {
 }
 
 /// A text-layer result for `page`, for the search tests below.
-fn find_text_result(page: usize, text: &str) -> pdfcraft_render::RenderedPage {
-    pdfcraft_render::RenderedPage {
+fn find_text_result(page: usize, text: &str) -> pidf_render::RenderedPage {
+    pidf_render::RenderedPage {
         request: RenderRequest { page, kind: RequestKind::Text, tag: TEXT_TAG, ..Default::default() },
         width: 0,
         height: 0,
         rgba: Default::default(),
         error: None,
         text: Some(Arc::new(find_test_text(text))),
+        glyphs: None,
         warnings: Vec::new(),
         millis: 0,
     }
@@ -645,13 +645,14 @@ fn automatic_search_match_follows_the_viewed_page_when_text_arrives_out_of_order
 
     let ctx = egui::Context::default();
     let request = |page| RenderRequest { page, kind: RequestKind::Text, tag: TEXT_TAG, ..Default::default() };
-    let result = |page, text: &str| pdfcraft_render::RenderedPage {
+    let result = |page, text: &str| pidf_render::RenderedPage {
         request: request(page),
         width: 0,
         height: 0,
         rgba: Default::default(),
         error: None,
         text: Some(Arc::new(find_test_text(text))),
+        glyphs: None,
         warnings: Vec::new(),
         millis: 0,
     };
@@ -794,13 +795,14 @@ fn a_failed_text_layer_keeps_the_automatic_anchor_without_jitter() {
     v.last_queue = vec![request];
     v.receive_result(
         &ctx,
-        pdfcraft_render::RenderedPage {
+        pidf_render::RenderedPage {
             request,
             width: 0,
             height: 0,
             rgba: Default::default(),
             error: Some("extraction failed".into()),
             text: None,
+            glyphs: None,
             warnings: Vec::new(),
             millis: 0,
         },
@@ -838,13 +840,14 @@ fn a_failed_text_layer_after_navigation_does_not_reveal_a_late_match() {
     v.last_queue = vec![failed];
     v.receive_result(
         &ctx,
-        pdfcraft_render::RenderedPage {
+        pidf_render::RenderedPage {
             request: failed,
             width: 0,
             height: 0,
             rgba: Default::default(),
             error: Some("extraction failed".into()),
             text: None,
+            glyphs: None,
             warnings: Vec::new(),
             millis: 0,
         },
@@ -979,9 +982,9 @@ fn a_page_count_shrink_ends_following_before_a_late_reveal() {
     v.rerun_find();
     assert_eq!((v.current, v.find.as_ref().unwrap().auto_page), (4, Some(4)), "the automatic choice is on the last page");
 
-    let info = pdfcraft_render::DocInfo {
+    let info = pidf_render::DocInfo {
         pages: (0..2)
-            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .map(|_| pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
             .collect(),
         ..Default::default()
     };
@@ -1088,7 +1091,7 @@ fn text_pages_pdf(lines: &[&str]) -> Vec<u8> {
 /// in page order, reading the pages whose text wasn't read for display.
 #[test]
 fn select_all_copies_the_whole_document_while_scrolling_continuously() {
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
     let v = &mut app.views[0];
     assert!(v.continuous, "continuous scrolling is the default");
@@ -1137,7 +1140,7 @@ fn select_all_copies_the_whole_document_while_scrolling_continuously() {
 /// those that failed before.
 #[test]
 fn a_document_copy_reads_only_the_pages_it_needs() {
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
     app.views[0].text_failed.insert(2);
     let job = crate::DocumentCopyJob::of(&app.views[0], app.session.get(app.views[0].id).unwrap());
@@ -1150,7 +1153,7 @@ fn a_document_copy_reads_only_the_pages_it_needs() {
 /// copied after it started, from the page or anywhere else (a text field, a comment).
 #[test]
 fn a_later_copy_cancels_a_document_copy_still_reading() {
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
     let ctx = egui::Context::default();
     // Another copy in the same frame (here a text field's) drops it.
@@ -1164,12 +1167,19 @@ fn a_later_copy_cancels_a_document_copy_still_reading() {
     assert!(app.document_copy.is_none(), "cancelled");
     let copies: Vec<_> = out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::CopyText(_))).collect();
     assert_eq!(copies, vec![&egui::OutputCommand::CopyText("a word".to_owned())], "the later copy stays");
-    // So does copying a page selection.
+    // So does copying a page selection whose page is read.
     app.views[0].select_all();
     assert!(app.copy_selected_text(0, &ctx) && app.document_copy.is_some());
+    app.views[0].texts.insert(0, Arc::new(line_text("abcdef")));
     app.views[0].select_text(0, 0, 5);
     app.copy_selected_text(0, &ctx);
     assert!(app.document_copy.is_none(), "a page selection's copy cancels it");
+    // One whose pages are still to be read replaces it with its own (#5017 review).
+    app.views[0].select_all();
+    assert!(app.copy_selected_text(0, &ctx) && app.document_copy.is_some());
+    app.views[0].select_text(0, 0, 5);
+    app.views[0].selection = Some(Selection { page: 0, span: Span::Run { anchor: 0, head: 0, head_page: 1, head_x: None } });
+    assert!(app.copy_selected_text(0, &ctx) && app.document_copy.is_some(), "the selection's own copy");
 }
 
 /// A press anywhere on a page ends Select All of the document, whatever the tool (here the
@@ -1177,7 +1187,7 @@ fn a_later_copy_cancels_a_document_copy_still_reading() {
 #[test]
 fn a_press_on_a_page_ends_select_all_of_the_document() {
     let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
         app
     });
@@ -1194,7 +1204,9 @@ fn a_press_on_a_page_ends_select_all_of_the_document() {
     h.state_mut().quick_tool = crate::QuickTool::Hand;
     h.state_mut().views[0].select_all();
     assert!(h.state().views[0].all_text);
-    let at = r.center();
+    // On the page and in the window: at fit width the page runs below the window (900 pt tall),
+    // so its centre can be off-screen; at most the window's middle, where the dialog sits below.
+    let at = egui::pos2(r.center().x, r.center().y.min(450.0));
     h.event(egui::Event::PointerMoved(at));
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     h.run_steps(1);
@@ -1218,11 +1230,11 @@ fn a_press_on_a_page_ends_select_all_of_the_document() {
 /// cancelled copy gives nothing (a new copy or a closed document cancels the old one).
 #[test]
 fn a_document_copy_reads_in_page_order_and_stops_when_cancelled() {
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
     // The middle page's text read for display already; the others read by the copy.
     let doc = app.session.get(app.views[0].id).unwrap();
-    let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), Default::default());
+    let mut r = pidf_render::PageRenderer::new(doc.bytes.clone(), Default::default());
     let middle = r.render(RenderRequest { page: 1, kind: RequestKind::Text, ..Default::default() }).text.unwrap();
     app.views[0].texts.insert(1, middle);
     let job = || crate::DocumentCopyJob::of(&app.views[0], app.session.get(app.views[0].id).unwrap());
@@ -1239,7 +1251,7 @@ fn select_all_of_the_document_only_while_scrolling_through_several_pages() {
     let one_line = |s: &str| PageText {
         glyphs: s
             .chars()
-            .map(|c| pdfcraft_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
+            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
             .collect(),
         line_of: s.chars().map(|_| 0).collect(),
         space_before: s.chars().map(|_| false).collect(),
@@ -1271,7 +1283,7 @@ fn text_layers_keep_the_selection_page() {
     let info = thumbnail_info(100);
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     let text = PageText {
-        glyphs: vec![pdfcraft_render::TextGlyph { text: "x".into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] }],
+        glyphs: vec![pidf_render::TextGlyph { text: "x".into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] }],
         line_of: vec![0],
         space_before: vec![false],
         truncated: false,
@@ -1284,6 +1296,157 @@ fn text_layers_keep_the_selection_page() {
     v.frame_visible = HashSet::from([90, 91]);
     let _ = v.prepare_render_queue(&info, 1.0);
     assert_eq!(v.selected_text().as_deref(), Some("x"), "stale selections still copy");
+    // Every page of a selection across pages stays, however far from the pages shown.
+    for p in 0..100 {
+        v.texts.insert(p, Arc::new(text.clone()));
+    }
+    v.selection = Some(Selection { page: 0, span: Span::Run { anchor: 0, head: 0, head_page: 40, head_x: None } });
+    let _ = v.prepare_render_queue(&info, 1.0);
+    assert!((0..=40).all(|p| v.texts.contains_key(&p)), "the selection's pages are kept");
+    assert_eq!(v.selected_text().map(|t| t.lines().count()), Some(41));
+}
+
+/// One line of 10-wide glyphs, one per char.
+fn line_text(s: &str) -> PageText {
+    PageText {
+        glyphs: s
+            .chars()
+            .map(|c| pidf_render::TextGlyph { text: c.into(), rect: [0.0, 0.0, 10.0, 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] })
+            .collect(),
+        line_of: s.chars().map(|_| 0).collect(),
+        space_before: s.chars().map(|_| false).collect(),
+        truncated: false,
+    }
+}
+
+/// Two lines of two glyphs: "ab" at the top, "cd" below it.
+fn two_line_text() -> PageText {
+    let glyph =
+        |c: char, y: f32| pidf_render::TextGlyph { text: c.into(), rect: [0.0, y, 10.0, y + 10.0], quad: [[0.0, 0.0]; 4], direction: [1.0, 0.0] };
+    PageText {
+        glyphs: vec![glyph('a', 0.0), glyph('b', 0.0), glyph('c', 20.0), glyph('d', 20.0)],
+        line_of: vec![0, 0, 1, 1],
+        space_before: vec![false; 4],
+        truncated: false,
+    }
+}
+
+/// Review of #5017: the selection bar goes where the drag ended, which is on screen: dragged
+/// back from page 3 to page 1, at the start of what page 1 has selected, not at the end of page
+/// 3 (perhaps scrolled away).
+#[test]
+fn the_selection_bar_sits_where_the_drag_ended() {
+    let text = Arc::new(two_line_text());
+    let texts: Vec<(usize, &Arc<PageText>)> = (1..=3).map(|p| (p, &text)).collect();
+    let anchor = |s: Selection| super::selection::bar_anchor(&s, &texts).map(|(page, r)| (page, r[1]));
+    // Backward: page 1, its top line (the first rectangle there).
+    let back = Selection { page: 3, span: Span::Run { anchor: 1, head: 0, head_page: 1, head_x: None } };
+    assert_eq!(anchor(back), Some((1, 0.0)));
+    // Forward: page 3, the last line selected there.
+    let forward = Selection { page: 1, span: Span::Run { anchor: 0, head: 3, head_page: 3, head_x: None } };
+    assert_eq!(anchor(forward), Some((3, 20.0)));
+    // On one page, as before: the end of the selection, whichever way it was dragged.
+    assert_eq!(anchor(Selection::run(2, 3, 0)), Some((2, 20.0)));
+    assert_eq!(anchor(Selection::run(2, 0, 3)), Some((2, 20.0)));
+}
+
+#[test]
+fn a_selection_across_pages_takes_the_rest_of_the_first_and_the_start_of_the_last() {
+    let s = Selection { page: 1, span: Span::Run { anchor: 2, head: 1, head_page: 3, head_x: None } };
+    assert_eq!(s.pages(), 1..=3);
+    assert!(s.spans_pages());
+    let on = |s: &Selection| (0..5).map(|p| s.run_on(p, 5)).collect::<Vec<_>>();
+    assert_eq!(on(&s), [None, Some(2..5), Some(0..5), Some(0..2), None]);
+    // Anchored on the last page and dragged back: the same glyphs.
+    let back = Selection { page: 3, span: Span::Run { anchor: 1, head: 2, head_page: 1, head_x: None } };
+    assert_eq!(on(&back), on(&s));
+    assert_eq!(back.pages(), 1..=3);
+    // On one page, as before: either way round, both ends included.
+    let one = Selection::run(2, 4, 1);
+    assert!(!one.spans_pages());
+    assert_eq!(on(&one), [None, None, Some(1..5), None, None]);
+    // A column selection stays on its page and has no reading-order run.
+    let column = Selection { page: 2, span: Span::Column { rect: [0.0, 0.0, 100.0, 100.0] } };
+    assert_eq!(column.pages(), 2..=2);
+    assert_eq!(column.run_on(2, 5), None);
+    let t = line_text("abcde");
+    assert!(column.rects_on(1, &t).is_empty() && column.text_on(1, &t).is_empty(), "nothing off its page");
+    // Extending moves the head, onto another page too; a column selection has none to move.
+    let mut ext = Selection::run(0, 3, 3);
+    ext.extend_to_at(2, 1, None);
+    assert_eq!(ext, Selection { page: 0, span: Span::Run { anchor: 3, head: 1, head_page: 2, head_x: None } });
+    let mut col = column;
+    col.extend_to_at(4, 0, None);
+    assert_eq!(col, column);
+    // Hostile indices: no overflow, no inverted range.
+    let edge = Selection { page: usize::MAX, span: Span::Run { anchor: usize::MAX, head: usize::MAX, head_page: usize::MAX, head_x: None } };
+    assert_eq!(edge.run_on(usize::MAX, 3), Some(usize::MAX..usize::MAX));
+    assert_eq!(edge.text_on(usize::MAX, &t), "");
+    // Glyph indices past a page's end (a stale selection) select only what is there.
+    let stale = Selection { page: 0, span: Span::Run { anchor: 3, head: 99, head_page: 1, head_x: None } };
+    assert_eq!(stale.text_on(0, &t), "de");
+    assert_eq!(stale.text_on(1, &t), "abcde");
+}
+
+#[test]
+fn a_selection_across_pages_copies_each_page_on_its_own_line_once_all_are_read() {
+    let info = thumbnail_info(4);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.texts.insert(0, Arc::new(line_text("abc")));
+    v.texts.insert(2, Arc::new(line_text("ghi")));
+    v.texts.insert(3, Arc::new(line_text("jkl")));
+    v.selection = Some(Selection { page: 2, span: Span::Run { anchor: 0, head: 1, head_page: 0, head_x: None } });
+    assert_eq!(v.selected_text(), None, "page 2 is not read yet: no short copy");
+    assert!(v.selection_quads(&info).is_empty(), "nor a short markup");
+    v.texts.insert(1, Arc::new(line_text("def")));
+    assert_eq!(v.selected_text().as_deref(), Some("bc\ndef\ng"));
+    // A page whose text could not be read has nothing selected and is passed over.
+    v.texts.remove(&1);
+    v.text_failed.insert(1);
+    assert_eq!(v.selected_text().as_deref(), Some("bc\ng"));
+    let pages: Vec<usize> = v.selection_quads(&info).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(pages, [0, 2], "one set of quads per page with text selected");
+    // A change to one of its pages ends it, as on one page; to another page it stays.
+    v.page_changed(3);
+    assert!(v.selection.is_some());
+    v.page_changed(1);
+    assert!(v.selection.is_none());
+}
+
+/// Copy with formatting takes one page's glyphs: a selection on one page keeps it, as before; one
+/// across pages copies plain text, every page's, rather than formatted text of one page.
+#[test]
+fn copy_with_formatting_takes_a_selection_on_one_page_only() {
+    let info = thumbnail_info(3);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.texts.insert(0, Arc::new(line_text("abc")));
+    v.texts.insert(1, Arc::new(line_text("def")));
+    v.selection = Some(Selection::run(0, 2, 1));
+    assert_eq!(v.selected_glyphs().map(|(page, _, glyphs)| (page, glyphs)), Some((0, vec![1, 2])));
+    // Glyphs past a stale selection's page end are left out.
+    v.selection = Some(Selection::run(0, 1, 99));
+    assert_eq!(v.selected_glyphs().map(|(_, _, glyphs)| glyphs), Some(vec![1, 2]));
+    v.selection = Some(Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 1, head_x: None } });
+    assert!(v.selected_glyphs().is_none(), "across pages: plain text");
+    assert_eq!(v.selected_text().as_deref(), Some("bc\nde"), "which has every page's part");
+}
+
+#[test]
+fn markup_on_several_pages_is_one_undo_step_named_like_one() {
+    let mark = |page| {
+        Edit::AddAnnotation(pidf_engine::NewAnnotation {
+            page,
+            shape: pidf_engine::Shape::TextMarkup { kind: pidf_engine::Markup::Highlight, quads: vec![[0.0; 8]] },
+            style: Default::default(),
+            contents: String::new(),
+            author: String::new(),
+        })
+    };
+    assert!(selection::one_undo_step(Vec::new()).is_none());
+    assert!(matches!(selection::one_undo_step(vec![mark(0)]), Some(Edit::AddAnnotation(_))));
+    let Some(Edit::Batch { label, edits }) = selection::one_undo_step(vec![mark(0), mark(1)]) else { panic!("a batch") };
+    assert_eq!((label.as_str(), edits.len()), (mark(0).label().wording, 2));
+    assert!(pidf_engine::EDIT_LABELS.contains(&label.as_str()), "a wording the catalogues translate");
 }
 
 #[test]
@@ -1309,7 +1472,7 @@ fn thumbnail_info(count: usize) -> DocInfo {
                     1 => (200.0, 4000.0),
                     _ => (4000.0, 200.0),
                 };
-                pdfcraft_render::PageInfo { width, height, label: (i + 1).to_string(), crop: [0.0, 0.0, width, height], rotation: 0 }
+                pidf_render::PageInfo { width, height, label: (i + 1).to_string(), crop: [0.0, 0.0, width, height], rotation: 0 }
             })
             .collect(),
         ..Default::default()
@@ -1367,13 +1530,14 @@ fn oversized_thumbnail_viewport_scales_all_admitted_cells_to_one_budget() {
     assert!(bytes <= THUMB_BYTES);
 }
 
-fn solid_result(request: RenderRequest, w: u32, h: u32) -> pdfcraft_render::RenderedPage {
-    pdfcraft_render::RenderedPage {
+fn solid_result(request: RenderRequest, w: u32, h: u32) -> pidf_render::RenderedPage {
+    pidf_render::RenderedPage {
         request,
         width: w,
         height: h,
-        rgba: pdfcraft_render::Pixels::from(vec![u32::MAX; rgba_bytes(w as usize, h as usize) / 4]),
+        rgba: pidf_render::Pixels::from(vec![u32::MAX; rgba_bytes(w as usize, h as usize) / 4]),
         text: None,
+        glyphs: None,
         error: None,
         warnings: Vec::new(),
         millis: 0,
@@ -1385,7 +1549,7 @@ fn solid_result(request: RenderRequest, w: u32, h: u32) -> pdfcraft_render::Rend
 fn replacing_a_page_after_layout_never_uploads_an_oversized_texture() {
     let ctx = egui::Context::default();
     ctx.input_mut(|i| i.max_texture_side = 2048);
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     let original = app.session.create_blank(200.0, 300.0, 1).unwrap();
     let replacement = app.session.create_blank(400.0, 500.0, 1).unwrap();
     app.open_bytes("original.pdf", None, original.as_ref().clone()).unwrap();
@@ -1680,7 +1844,7 @@ fn continuous_two_page_prefetch_counts_rows_from_the_end_of_the_row_shown() {
 fn scrolling_the_other_way_drops_the_prefetch_from_the_queue() {
     let info = DocInfo {
         pages: (0..20)
-            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .map(|_| pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
             .collect(),
         ..Default::default()
     };
@@ -1761,7 +1925,7 @@ fn an_arriving_raster_evicts_pages_nobody_asks_for_and_then_pages_behind_the_scr
 fn a_tiled_page_ahead_keeps_its_sharper_raster() {
     let ctx = egui::Context::default();
     let mut v = view(20, PageLayout::Single, true);
-    let p = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    let p = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let (scale, max_side) = (12.0, 16384.0);
     let backdrop = BASE_SIDE / 400.0;
     // At 12× the page is 4800 pixels tall: tiled, with a 2048-pixel backdrop.
@@ -1991,7 +2155,7 @@ fn thumbnail_tags_do_not_change_as_a_row_scrolls_in_or_out() {
 #[test]
 fn many_open_documents_share_one_raster_allowance_and_close_releases_handles() {
     let ctx = egui::Context::default();
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     let bytes = app.session.create_blank(612.0, 792.0, 1).unwrap();
     let mut expected = Vec::new();
     for index in 0..6 {
@@ -2051,8 +2215,8 @@ fn suspended_signature_preview_releases_layers_and_rebuilds_without_editing() {
     let ctx = egui::Context::default();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(12, 4, image::Rgba([20, 30, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let image = pdfcraft_engine::SignatureImage::from_bytes(png.get_ref()).unwrap();
-    let mut session = pdfcraft_engine::Session::new();
+    let image = pidf_engine::SignatureImage::from_bytes(png.get_ref()).unwrap();
+    let mut session = pidf_engine::Session::new();
     let blank = session.create_blank(300.0, 400.0, 1).unwrap();
     let id = session.open_new("signature-preview.pdf", blank).unwrap();
     let info = session.get(id).unwrap().info.pages[0].clone();
@@ -2114,7 +2278,7 @@ fn suspending_a_view_releases_owned_raster_textures_and_queue_state() {
 #[test]
 fn edit_text_boxes_stay_drawn_while_page_input_is_blocked() {
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         let bytes = app.session.create_blank(300.0, 400.0, 1).unwrap();
         app.open_bytes("blank.pdf", None, bytes.as_ref().clone()).unwrap();
         app.quick_tool = QuickTool::EditText;
@@ -2138,9 +2302,9 @@ fn a_cut_page_is_named_beside_an_xfa_form_notice() {
     use egui_kittest::kittest::Queryable;
 
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
-        let bytes = pdfcraft_xfa::fixtures::static_shell("<form1><page1><name>Ada</name></page1></form1>");
+        let bytes = pidf_xfa::fixtures::static_shell("<form1><page1><name>Ada</name></page1></form1>");
         app.open_bytes("form.pdf", None, bytes).unwrap();
         app
     });
@@ -2148,8 +2312,75 @@ fn a_cut_page_is_named_beside_an_xfa_form_notice() {
     h.get_by_label_contains("XFA data are kept in step");
     h.state_mut().views[0].cut_pages.insert(0);
     h.run_steps(2);
-    h.get_by_label_contains("Page 1 holds more content than PdfCraft can read");
+    h.get_by_label_contains("Page 1 holds more content than PiDF can read");
     h.get_by_label_contains("XFA data are kept in step");
+}
+
+/// Every render warning but content truncation is kept per page for the notice bar until the
+/// page's content is invalidated, so one silent render does not flicker it (#4340).
+#[test]
+fn render_warnings_are_kept_per_page_until_the_page_changes() {
+    use pidf_render::{RenderRequest, RenderWarning, RenderedPage};
+
+    let mut v = view(1, PageLayout::Single, true);
+    let ctx = egui::Context::default();
+    let request = RenderRequest { page: 0, kind: RequestKind::Pixels, tag: 7, ..Default::default() };
+    let text_request = RenderRequest { page: 0, kind: RequestKind::Text, tag: TEXT_TAG, ..Default::default() };
+    v.last_queue = vec![request, text_request];
+    let result = |request, warnings| RenderedPage {
+        request,
+        width: 0,
+        height: 0,
+        rgba: Default::default(),
+        error: None,
+        text: None,
+        glyphs: None,
+        warnings,
+        millis: 0,
+    };
+    v.receive_result(&ctx, result(request, vec![RenderWarning::ColourFallback, RenderWarning::ContentTruncated]));
+    assert!(v.cut_pages.contains(&0), "content truncation keeps its own bar");
+    assert_eq!(v.warned_pages.get(&0), Some(&vec![RenderWarning::ColourFallback]), "the other warning is kept");
+    v.receive_result(&ctx, result(text_request, Vec::new()));
+    assert_eq!(v.warned_pages.get(&0), Some(&vec![RenderWarning::ColourFallback]), "a text result does not clear the page's warning");
+    v.receive_result(&ctx, result(request, Vec::new()));
+    assert_eq!(v.warned_pages.get(&0), Some(&vec![RenderWarning::ColourFallback]), "a silent render does not clear it");
+    v.warn_notice_dismissed.insert(0);
+    v.invalidate_content();
+    assert!(!v.warned_pages.contains_key(&0), "an edit or view change clears it with the page");
+    // The dismissal names page 0 by index; a page-list edit may put another page there, so it
+    // goes with the warning it dismissed rather than hiding that page's first warning.
+    assert!(v.warn_notice_dismissed.is_empty(), "a dismissed warning does not outlive its page list");
+}
+
+/// An edit drops that page's cached warnings together with the reader's dismissal of them: a
+/// different warning found after the edit is named, though the page's old one was dismissed
+/// (#4340 review).
+#[test]
+fn a_warning_after_an_edit_on_a_dismissed_page_is_named() {
+    use egui_kittest::kittest::Queryable;
+    use pidf_render::RenderWarning;
+
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
+        let mut app = PiDFApp::new();
+        app.set_option("language", "en").unwrap();
+        let bytes = app.session.create_blank(300.0, 400.0, 2).unwrap();
+        app.open_bytes("blank.pdf", None, bytes.as_ref().clone()).unwrap();
+        app
+    });
+    h.run_steps(3);
+    h.state_mut().views[0].warned_pages.insert(0, vec![RenderWarning::ColourFallback]);
+    h.run_steps(2);
+    h.get_by_label_contains("painted in a fallback colour");
+    h.get_by_label("Dismiss").click();
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("painted in a fallback colour").is_none(), "the warning bar can be dismissed");
+    // The page is edited, so the renderer finds a different warning on it: the old dismissal
+    // covered the warning that is gone, not this one.
+    h.state_mut().views[0].page_changed(0);
+    h.state_mut().views[0].warned_pages.insert(0, vec![RenderWarning::Type3WidthsMissing]);
+    h.run_steps(2);
+    h.get_by_label_contains("spaced by their procedures");
 }
 
 /// Dismissing another notice doesn't hide a page found cut later (#623), and dismissing the
@@ -2159,7 +2390,7 @@ fn a_page_found_cut_after_a_dismissal_is_still_named() {
     use egui_kittest::kittest::Queryable;
 
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
         let bytes = app.session.create_blank(300.0, 400.0, 2).unwrap();
         app.open_bytes("blank.pdf", None, bytes.as_ref().clone()).unwrap();
@@ -2170,7 +2401,7 @@ fn a_page_found_cut_after_a_dismissal_is_still_named() {
     h.state_mut().views[0].notice_dismissed = true;
     h.state_mut().views[0].cut_pages.insert(0);
     h.run_steps(2);
-    h.get_by_label_contains("Page 1 holds more content than PdfCraft can read");
+    h.get_by_label_contains("Page 1 holds more content than PiDF can read");
     h.get_by_label("Dismiss").click();
     h.run_steps(2);
     assert!(h.query_by_label_contains("holds more content").is_none(), "the cut-page notice can be dismissed");
@@ -2181,7 +2412,7 @@ fn a_page_found_cut_after_a_dismissal_is_still_named() {
     assert!(h.query_by_label_contains("holds more content").is_none(), "the dismissed page stays dismissed");
     h.state_mut().views[0].cut_pages.insert(1);
     h.run_steps(2);
-    h.get_by_label_contains("2 pages hold more content than PdfCraft can read, page 1 first");
+    h.get_by_label_contains("2 pages hold more content than PiDF can read, page 1 first");
 }
 
 /// Ctrl+wheel zooms a visible window that another application has focus over, as plain
@@ -2189,7 +2420,7 @@ fn a_page_found_cut_after_a_dismissal_is_still_named() {
 #[test]
 fn ctrl_wheel_zooms_an_unfocused_window() {
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         let bytes = app.session.create_blank(300.0, 400.0, 1).unwrap();
         app.open_bytes("blank.pdf", None, bytes.as_ref().clone()).unwrap();
         app
@@ -2223,7 +2454,7 @@ fn virtualized_organizer_keeps_insert_gaps_at_document_positions() {
     use egui_kittest::kittest::Queryable;
 
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         let bytes = app.session.create_blank(300.0, 400.0, 100).unwrap();
         app.open_bytes("organize-gaps.pdf", None, bytes.as_ref().clone()).unwrap();
         app.views[0].organize = true;
@@ -2254,7 +2485,7 @@ fn virtualized_organizer_keeps_insert_gaps_at_document_positions() {
 #[test]
 fn real_shell_pages_organizer_and_print_only_collect_current_thumbnail_consumers() {
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 900.0)).build_eframe(|_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         let bytes = app.session.create_blank(612.0, 792.0, 10_000).unwrap();
         app.open_bytes("synthetic-ten-thousand.pdf", None, bytes.as_ref().clone()).unwrap();
         app.right = Some(RightPanel::Pages);
@@ -2359,8 +2590,7 @@ fn reselecting_the_layout_does_not_scroll_to_top() {
 
 #[test]
 fn fit_page_and_height_hold_still_while_mixed_page_sizes_scroll_past() {
-    let page =
-        |width: f32, height: f32| pdfcraft_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
+    let page = |width: f32, height: f32| pidf_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
     let info = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 800.0)], ..Default::default() };
     for fit in [Fit::Page, Fit::Height] {
         let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
@@ -2384,8 +2614,7 @@ fn fit_page_and_height_hold_still_while_mixed_page_sizes_scroll_past() {
 /// on its own included; two-page view in the window keeps one zoom for the document.
 #[test]
 fn full_screen_two_page_view_fits_the_spread_it_shows() {
-    let page =
-        |width: f32, height: f32| pdfcraft_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
+    let page = |width: f32, height: f32| pidf_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
     // Spreads [0, 1] small, [2, 3] large; with a cover page [0], [1, 2] mixed, [3].
     let info = DocInfo { pages: vec![page(300.0, 400.0), page(300.0, 400.0), page(600.0, 800.0), page(600.0, 800.0)], ..Default::default() };
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
@@ -2399,22 +2628,41 @@ fn full_screen_two_page_view_fits_the_spread_it_shows() {
     assert!(small > windowed * 1.9, "the small spread fills the screen: {small} vs {windowed}");
     v.current = 3;
     v.fit_zoom(&info);
-    assert!((v.zoom - windowed).abs() < 1e-4, "the large spread fits as before");
+    // The large spread fits the screen edge to edge, without the window's margins (#576).
+    let edge_to_edge = (v.viewport_w - v.page_gap()) / (2.0 * 600.0 * PT);
+    assert!((v.zoom - edge_to_edge).abs() < 1e-4 && v.zoom > windowed, "the large spread fills the screen: {} vs {edge_to_edge}", v.zoom);
     v.current = 1;
     v.fit_zoom(&info);
     assert_eq!(v.zoom, small, "page 2 is in the first spread");
-    // With a cover page: [0] alone, then [1, 2] (the large page decides), then [3].
+    // With a cover page: [0] alone, then [1, 2], then [3].
     v.cover = true;
     v.current = 0;
     v.fit_zoom(&info);
     assert_eq!(v.zoom, small, "the cover page alone");
+    // The mixed spread [1, 2] fits its two pages' own widths side by side, 300 + 600 points,
+    // and not twice the wider one: here the height decides.
     v.current = 1;
     v.fit_zoom(&info);
-    assert!((v.zoom - windowed).abs() < 1e-4, "page 2 shares a spread with the large page 3");
+    let mixed_fit = ((v.viewport_w - v.page_gap()) / (900.0 * PT)).min(v.viewport_h / (800.0 * PT));
+    assert!((v.zoom - mixed_fit).abs() < 1e-4 && v.zoom > edge_to_edge, "page 2 shares a spread with the large page 3: {} vs {mixed_fit}", v.zoom);
+    // And the content is as wide as that spread, so the spread is centred on the screen: room for
+    // twice the larger page would centre it past the screen's right edge.
+    let content_w = v.content_width(&info, v.viewport_w);
+    let rects = v.layout(&info, content_w, 1.0);
+    let (left, right) = (rects[1].min.x, rects[2].max.x);
+    assert!(content_w <= v.viewport_w + 0.5, "the spread needs no scrolling: {content_w}");
+    assert!(left >= -0.5 && right <= v.viewport_w + 0.5, "the spread is on the screen: {left}..{right}");
+    assert!((left - (v.viewport_w - right)).abs() < 1.0, "and centred: {left}..{right}");
+    // The cover alone keeps its spread's blank slot, and is on the screen too.
+    v.current = 0;
+    v.fit_zoom(&info);
+    let content_w = v.content_width(&info, v.viewport_w);
+    let cover = v.layout(&info, content_w, 1.0)[0];
+    assert!(cover.min.x >= v.viewport_w / 2.0 && cover.max.x <= v.viewport_w + 0.5, "the cover sits on the right: {cover:?}");
     // Scrolling while in full screen fits the document, as scrolling does in the window.
     (v.continuous, v.current) = (true, 0);
     v.fit_zoom(&info);
-    assert!((v.zoom - windowed).abs() < 1e-4, "continuous full screen keeps one zoom");
+    assert!((v.zoom - edge_to_edge).abs() < 1e-4, "continuous full screen keeps one zoom");
     v.continuous = false;
     // The cover page is a spread of its own even when the next page is larger.
     let mixed = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 800.0), page(600.0, 800.0)], ..Default::default() };
@@ -2427,12 +2675,22 @@ fn full_screen_two_page_view_fits_the_spread_it_shows() {
     (v.layout, v.continuous) = (PageLayout::TwoUp, false);
     v.fit_zoom(&info);
     assert!((v.zoom - windowed).abs() < 1e-4, "in the window, one zoom for the document");
+    // With Fill off, full screen keeps the window's display (#4273): two-page view keeps one zoom
+    // for the document, and its width, as the spreads turn.
+    let content_w = v.content_width(&info, v.viewport_w);
+    v.full_screen_fill = false;
+    v.enter_presentation();
+    for current in [0, 1, 3] {
+        v.current = current;
+        v.fit_zoom(&info);
+        assert!((v.zoom - windowed).abs() < 1e-4, "fill off, page {current}: the window's zoom, {} vs {windowed}", v.zoom);
+        assert_eq!(v.content_width(&info, v.viewport_w), content_w, "fill off, page {current}: the window's width");
+    }
 }
 
 #[test]
 fn fit_width_fits_the_shown_page_in_single_page_view_only() {
-    let page =
-        |width: f32, height: f32| pdfcraft_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
+    let page = |width: f32, height: f32| pidf_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
     let info = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 400.0)], ..Default::default() };
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     (v.fit, v.viewport_w, v.viewport_h) = (Fit::Width, 1000.0, 800.0);
@@ -2458,7 +2716,7 @@ fn fit_width_fits_the_shown_page_in_single_page_view_only() {
 #[test]
 fn layouts_match_their_commands_and_names() {
     for l in PageLayout::ORDER {
-        let spec = pdfcraft_engine::commands::command(l.command()).expect("registered");
+        let spec = pidf_engine::commands::command(l.command()).expect("registered");
         assert_eq!((l.label(), l.icon()), (spec.label, spec.icon), "{l:?}");
         assert_eq!(PageLayout::from_command(l.command()), Some(l));
         assert_eq!(PageLayout::try_parse(l.as_str()), Some(l));
@@ -2471,9 +2729,9 @@ fn layouts_match_their_commands_and_names() {
 fn a_null_xyz_coordinate_keeps_the_readers_place_on_the_new_page() {
     // CAD exports link each cross-reference as `/XYZ null null 0`. Acrobat keeps the
     // point at the window's top-left (and the zoom) when following one to another sheet.
-    let info = pdfcraft_render::DocInfo {
+    let info = pidf_render::DocInfo {
         pages: (0..3)
-            .map(|_| pdfcraft_render::PageInfo { width: 842.0, height: 595.0, label: String::new(), crop: [0.0, 0.0, 842.0, 595.0], rotation: 0 })
+            .map(|_| pidf_render::PageInfo { width: 842.0, height: 595.0, label: String::new(), crop: [0.0, 0.0, 842.0, 595.0], rotation: 0 })
             .collect(),
         ..Default::default()
     };
@@ -2510,9 +2768,9 @@ fn a_null_xyz_coordinate_keeps_the_readers_place_on_the_new_page() {
 
 #[test]
 fn destinations_set_the_zoom_mode_and_the_point_to_show() {
-    let info = pdfcraft_render::DocInfo {
+    let info = pidf_render::DocInfo {
         pages: (0..3)
-            .map(|_| pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
+            .map(|_| pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 })
             .collect(),
         ..Default::default()
     };
@@ -2546,7 +2804,7 @@ fn destinations_set_the_zoom_mode_and_the_point_to_show() {
     // A page past the end goes to the last page; a page the document info lacks, to its top.
     v.go_to_dest(usize::MAX, DestView::FitH { top: Some(100.0) }, &info);
     assert_eq!((v.current, v.goto_point.map(|g| g.0)), (2, Some(2)));
-    let empty = pdfcraft_render::DocInfo::default();
+    let empty = pidf_render::DocInfo::default();
     v.go_to_dest(1, DestView::FitH { top: Some(100.0) }, &empty);
     assert_eq!((v.current, v.goto_point), (1, None));
 }
@@ -2562,13 +2820,14 @@ fn page_text_failure_preserves_valid_search_match_without_jitter() {
     let ctx = egui::Context::default();
     v.receive_result(
         &ctx,
-        pdfcraft_render::RenderedPage {
+        pidf_render::RenderedPage {
             request: req,
             width: 0,
             height: 0,
             rgba: Default::default(),
             error: Some("extraction failed".into()),
             text: None,
+            glyphs: None,
             warnings: Vec::new(),
             millis: 0,
         },
@@ -2612,14 +2871,14 @@ fn a_moved_picture_is_drawn_from_the_fresh_raster_while_a_tile_is_still_stale() 
     }
     bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1100.0)).build_eframe(move |_cc| {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         app.set_option("language", "en").unwrap();
         app.open_bytes("picture.pdf", None, bytes.clone()).unwrap();
         app.set_option("zoom", "100").unwrap();
         app.quick_tool = QuickTool::EditText;
         app
     });
-    let settle = |h: &mut egui_kittest::Harness<'static, PdfCraftApp>| {
+    let settle = |h: &mut egui_kittest::Harness<'static, PiDFApp>| {
         for _ in 0..400 {
             h.step();
             if !h.state().render_pending() {
@@ -2641,7 +2900,7 @@ fn a_moved_picture_is_drawn_from_the_fresh_raster_while_a_tile_is_still_stale() 
     };
     let (old, new) = (Rect::from_two_pos(at(42.0, 262.0), at(98.0, 318.0)), Rect::from_two_pos(at(182.0, 82.0), at(238.0, 138.0)));
     // Select the picture and drag it, without overlap, from (40, 260) to (180, 80).
-    let drag = |h: &mut egui_kittest::Harness<'static, PdfCraftApp>, from: Pos2, to: Pos2, release: bool| {
+    let drag = |h: &mut egui_kittest::Harness<'static, PiDFApp>, from: Pos2, to: Pos2, release: bool| {
         h.hover_at(from);
         h.run_steps(1);
         h.drag_at(from);
@@ -2695,12 +2954,50 @@ fn a_moved_picture_is_drawn_from_the_fresh_raster_while_a_tile_is_still_stale() 
     h.state_mut().views[0].tiles.clear();
 }
 
+/// Review on #5325: one Esc closes one thing. With a form field being filled (a check box that
+/// has the focus) and text selected, the page leaves the selection for the next Esc: the field's
+/// editor takes this one.
+#[test]
+fn esc_with_a_field_being_filled_leaves_the_selection() {
+    let mut v = view(3, PageLayout::Single, true);
+    v.all_text = true;
+    v.forms.focus = Some(crate::forms_ui::Focus {
+        name: "agree".into(),
+        obj: None,
+        widget: 0,
+        text: String::new(),
+        picked: Vec::new(),
+        request_focus: false,
+        select_all: false,
+        press: None,
+        calendar: None,
+        calendar_rect: None,
+        calendar_text: None,
+        list: Default::default(),
+        had_focus: true,
+    });
+    let ctx = egui::Context::default();
+    ctx.input_mut(|i| {
+        i.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    });
+    shortcuts(&mut v, &ctx, Default::default(), true, Default::default());
+    assert!(v.all_text, "the selection stays while the field takes Esc");
+    v.forms.focus = None;
+    shortcuts(&mut v, &ctx, Default::default(), true, Default::default());
+    assert!(!v.all_text, "with no field being filled, Esc clears the selection");
+}
+
 /// Review on #4378: `FitWindow` measures the spread the view shows, its pages side by side
 /// and as tall as the taller one, with one page in a spread that has only one.
 #[test]
 fn first_page_now_measures_the_pages_in_the_spread() {
-    let page =
-        |width: f32, height: f32| pdfcraft_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
+    let page = |width: f32, height: f32| pidf_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, width, height], rotation: 0 };
     let info = DocInfo { pages: vec![page(300.0, 400.0), page(600.0, 800.0), page(200.0, 500.0)], ..Default::default() };
     let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
     let one = v.first_page_now(&info).expect("a page");
@@ -2746,8 +3043,8 @@ fn presenter_frame_animating(ctx: &egui::Context, v: &mut DocView, info: &DocInf
 /// on screen waiting for it, and the page's own time can start.
 #[test]
 fn a_transition_into_a_page_that_failed_to_render_ends_at_once() {
-    use pdfcraft_render::{PageTransition, TransitionStyle};
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    use pidf_render::{PageTransition, TransitionStyle};
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let wipe = PageTransition {
         page: 1,
         style: Some(TransitionStyle::Wipe),
@@ -2777,8 +3074,8 @@ fn a_transition_into_a_page_that_failed_to_render_ends_at_once() {
 /// for a frame after frame: the render cache wakes the window while pages are queued.
 #[test]
 fn a_transition_waiting_for_its_page_does_not_redraw_every_frame() {
-    use pdfcraft_render::{PageTransition, TransitionStyle};
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    use pidf_render::{PageTransition, TransitionStyle};
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let wipe = PageTransition {
         page: 1,
         style: Some(TransitionStyle::Wipe),
@@ -2812,8 +3109,8 @@ fn a_transition_waiting_for_its_page_does_not_redraw_every_frame() {
 /// after it): the presenter then stays on it without asking for a frame after frame.
 #[test]
 fn a_display_time_on_the_last_spread_does_not_redraw_every_frame() {
-    use pdfcraft_render::PageTransition;
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    use pidf_render::PageTransition;
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let timed = PageTransition {
         page: 2,
         style: None,
@@ -2845,8 +3142,8 @@ fn a_display_time_on_the_last_spread_does_not_redraw_every_frame() {
 /// a slow render that still shows Rendering… does not use it up.
 #[test]
 fn a_display_time_starts_once_the_page_has_rendered() {
-    use pdfcraft_render::PageTransition;
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    use pidf_render::PageTransition;
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let timed = PageTransition {
         page: 0,
         style: None,
@@ -2879,8 +3176,8 @@ fn a_display_time_starts_once_the_page_has_rendered() {
 /// it still showing Rendering… holds the spread (#5316 review).
 #[test]
 fn a_display_time_in_two_page_view_waits_for_the_whole_spread() {
-    use pdfcraft_render::PageTransition;
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    use pidf_render::PageTransition;
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let timed = PageTransition {
         page: 0,
         style: None,
@@ -2914,8 +3211,8 @@ fn a_display_time_in_two_page_view_waits_for_the_whole_spread() {
 
 /// Page 1 of `pages` 300×400 pt pages, with `transitions`, in full screen (single page), its
 /// raster in. The other pages get theirs with [`give_raster`].
-fn presenting_view(pages: usize, transitions: Vec<pdfcraft_render::PageTransition>, ctx: &egui::Context) -> (DocView, DocInfo) {
-    let page = pdfcraft_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+fn presenting_view(pages: usize, transitions: Vec<pidf_render::PageTransition>, ctx: &egui::Context) -> (DocView, DocInfo) {
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
     let info = DocInfo { pages: vec![page; pages], transitions, ..Default::default() };
     let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout: PageLayout::Single, continuous: false, ..Default::default() });
     v.enter_presentation();
@@ -2937,15 +3234,15 @@ fn turn_to(ctx: &egui::Context, v: &mut DocView, page: usize) {
 }
 
 /// A page's `/Trans` (style and `/D`) and `/Dur`, the rest as the spec's defaults.
-fn trans(page: usize, style: Option<pdfcraft_render::TransitionStyle>, duration: f32, display: Option<f32>) -> pdfcraft_render::PageTransition {
-    pdfcraft_render::PageTransition { page, style, duration, horizontal: true, inward: true, direction: Some(0), scale: 1.0, opaque: false, display }
+fn trans(page: usize, style: Option<pidf_render::TransitionStyle>, duration: f32, display: Option<f32>) -> pidf_render::PageTransition {
+    pidf_render::PageTransition { page, style, duration, horizontal: true, inward: true, direction: Some(0), scale: 1.0, opaque: false, display }
 }
 
 /// A page with a transition but no display time (ISO 32000-2 Table 31, `Dur`: "By default, the
 /// viewer shall not advance automatically") stays until the user turns it, however long it shows.
 #[test]
 fn a_page_without_a_display_time_never_advances_by_itself() {
-    use pdfcraft_render::TransitionStyle;
+    use pidf_render::TransitionStyle;
     let ctx = egui::Context::default();
     let (mut v, info) = presenting_view(3, vec![trans(0, Some(TransitionStyle::Wipe), 1.0, None)], &ctx);
     for now in [0.0, 1.0, 60.0, 86_400.0, 1.0e7] {
@@ -2999,7 +3296,7 @@ fn a_display_time_longer_than_a_day_is_cut_to_a_day() {
 /// screen.
 #[test]
 fn a_transition_of_a_day_ends_within_ten_seconds() {
-    use pdfcraft_render::TransitionStyle;
+    use pidf_render::TransitionStyle;
     for duration in [86_400.0, f32::MAX] {
         let ctx = egui::Context::default();
         let (mut v, info) = presenting_view(3, vec![trans(1, Some(TransitionStyle::Wipe), duration, None)], &ctx);
@@ -3017,7 +3314,7 @@ fn a_transition_of_a_day_ends_within_ten_seconds() {
 /// (a negative one would otherwise never end).
 #[test]
 fn a_transition_of_zero_or_negative_length_cuts() {
-    use pdfcraft_render::TransitionStyle;
+    use pidf_render::TransitionStyle;
     for duration in [0.0, -1.0, f32::NAN, f32::NEG_INFINITY] {
         let ctx = egui::Context::default();
         let (mut v, info) = presenting_view(3, vec![trans(1, Some(TransitionStyle::Wipe), duration, None)], &ctx);
@@ -3029,12 +3326,31 @@ fn a_transition_of_zero_or_negative_length_cuts() {
     }
 }
 
+/// Full screen that keeps a continuous display (Fill screen off, #4273) scrolls from page to page:
+/// a page's transition doesn't play over the scrolling pages.
+#[test]
+fn full_screen_that_keeps_scrolling_plays_no_transition() {
+    use pidf_render::TransitionStyle;
+    let ctx = egui::Context::default();
+    let page = pidf_render::PageInfo { width: 300.0, height: 400.0, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: 0 };
+    let info = DocInfo { pages: vec![page; 3], transitions: vec![trans(1, Some(TransitionStyle::Wipe), 1.0, None)], ..Default::default() };
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults { layout: PageLayout::Single, continuous: true, ..Default::default() });
+    v.full_screen_fill = false;
+    v.enter_presentation();
+    assert!(v.continuous(), "Fill screen off keeps continuous scrolling");
+    give_raster(&ctx, &mut v, 0);
+    presenter_frame(&ctx, &mut v, &info, 0.0);
+    turn_to(&ctx, &mut v, 1);
+    presenter_frame(&ctx, &mut v, &info, 0.1);
+    assert!(!v.presenting_a_transition(), "no Wipe over a scrolling display");
+}
+
 /// A style the spec doesn't name is read as its default R, Replace (ISO 32000-2 Table 164: "The
 /// new page simply replaces the old one with no special transition effect"): the page changes at
 /// once, and its display time still counts.
 #[test]
 fn an_unknown_transition_style_cuts_and_keeps_the_display_time() {
-    use pdfcraft_render::TransitionStyle;
+    use pidf_render::TransitionStyle;
     let ctx = egui::Context::default();
     let unknown = TransitionStyle::from_name("Spiral");
     let (mut v, info) = presenting_view(3, vec![trans(1, Some(unknown), 5.0, Some(1.0))], &ctx);
@@ -3052,7 +3368,7 @@ fn an_unknown_transition_style_cuts_and_keeps_the_display_time() {
 /// the page's display time still counts from when it is on screen.
 #[test]
 fn without_animations_a_transition_cuts_and_the_display_time_counts() {
-    use pdfcraft_render::TransitionStyle;
+    use pidf_render::TransitionStyle;
     let ctx = egui::Context::default();
     let (mut v, info) = presenting_view(3, vec![trans(1, Some(TransitionStyle::Wipe), 5.0, Some(1.0))], &ctx);
     presenter_frame_animating(&ctx, &mut v, &info, 0.0, false);
@@ -3087,13 +3403,7 @@ fn image_handles_account_for_document_and_view_rotation() {
         for view_rotation in [0, 90, 180, 270] {
             let (width, height) = if page_rotation % 180 == 0 { (300.0, 400.0) } else { (400.0, 300.0) };
             let info = DocInfo {
-                pages: vec![pdfcraft_render::PageInfo {
-                    width,
-                    height,
-                    label: String::new(),
-                    crop: [0.0, 0.0, 300.0, 400.0],
-                    rotation: page_rotation,
-                }],
+                pages: vec![pidf_render::PageInfo { width, height, label: String::new(), crop: [0.0, 0.0, 300.0, 400.0], rotation: page_rotation }],
                 ..Default::default()
             };
             let size = if view_rotation % 180 == 0 { vec2(width, height) } else { vec2(height, width) };
@@ -3157,13 +3467,13 @@ fn enhancing_a_scan_re_renders_the_page_shown() {
         )
         .as_bytes(),
     );
-    let mut app = PdfCraftApp::new();
+    let mut app = PiDFApp::new();
     app.open_bytes("scan.pdf", None, pdf).unwrap();
     let (i, doc) = app.active_ids().unwrap();
     let ctx = egui::Context::default();
     let tex = ctx.load_texture("before", egui::ColorImage::filled([1, 1], Color32::WHITE), TextureOptions::LINEAR);
     app.views[i].pages.insert(0, PageTex { tag: 1000, tex });
-    let job = app.session.scan_clean_job(doc, &[], pdfcraft_engine::scan_clean::ScanCleanSettings::default()).unwrap();
+    let job = app.session.scan_clean_job(doc, &[], pidf_engine::scan_clean::ScanCleanSettings::default()).unwrap();
     let cleaned = job.run(|_, _| true).unwrap();
     assert_eq!(cleaned.report.pages, vec![0], "the page is a scan and gets cleaned");
     let progress =
@@ -3181,10 +3491,10 @@ fn only_pixel_snapping_passes_for_fitting_the_view() {
     let page = |height: f32| [Rect::from_min_size(pos2(0.0, MARGIN), vec2(300.0, height))];
     for ppp in [1.0, 2.0] {
         let slack = 0.5 / ppp;
-        let (_, content) = vertical_placement(false, &page(600.0 + slack), &[0], 600.0, ppp);
+        let (_, content) = vertical_placement(false, &page(600.0 + slack), &[0], 600.0, MARGIN, ppp);
         assert_eq!(content, 600.0, "at {ppp}x, snapping's half pixel still fits");
         for over in [slack + 0.1, 1.0] {
-            let (shift, content) = vertical_placement(false, &page(600.0 + over), &[0], 600.0, ppp);
+            let (shift, content) = vertical_placement(false, &page(600.0 + over), &[0], 600.0, MARGIN, ppp);
             assert_eq!((shift, content), (0.0, 600.0 + over + 2.0 * MARGIN), "at {ppp}x, {over} pt too tall scrolls");
         }
     }
@@ -3192,4 +3502,191 @@ fn only_pixel_snapping_passes_for_fitting_the_view() {
     for ppp in [0.0, f32::NAN, f32::INFINITY] {
         assert!(!fits_height(Rect::from_min_size(pos2(0.0, 0.0), vec2(1.0, 600.5)), 600.0, ppp));
     }
+}
+
+/// Review of #5017: a selection across pages copied before every page it covers is read is not
+/// dropped. Copy stays on and reads those pages off the UI thread, taking only the part each
+/// page has selected.
+#[test]
+fn a_selection_across_pages_still_to_be_read_is_copied_once_read() {
+    let mut app = PiDFApp::new();
+    app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
+    // From the second glyph of page 1 to the first of page 3, no page read yet.
+    app.views[0].selection = Some(Selection { page: 0, span: Span::Run { anchor: 1, head: 0, head_page: 2, head_x: None } });
+    let span = app.views[0].selection_waits_for_text().expect("waits for its pages");
+    assert_eq!(span, TextSpan { start: (0, 1), end: (2, 0) });
+    assert!(app.views[0].selected_text().is_none(), "nothing to copy on this thread yet");
+    assert!(pidf_engine::commands::command("edit.copy").is_some_and(|c| app.command_enabled(c)), "Copy stays on");
+    // The job reads only the selection's part of each page, and no page outside it.
+    let doc = app.session.get(app.views[0].id).unwrap();
+    let text = crate::DocumentCopyJob::of_selection(&app.views[0], doc, span).text(&std::sync::atomic::AtomicBool::new(false));
+    assert_eq!(text.as_deref(), Some("lpha one\nBravo two\nC"));
+    let later = crate::DocumentCopyJob::of_selection(&app.views[0], doc, TextSpan { start: (1, 0), end: (1, 4) });
+    assert!(matches!(later.pages[0], crate::CopyPage::Skip) && matches!(later.pages[2], crate::CopyPage::Skip));
+    assert_eq!(later.text(&std::sync::atomic::AtomicBool::new(false)).as_deref(), Some("Bravo"));
+    // Copy starts that job, and the clipboard gets the text when it is done.
+    let ctx = egui::Context::default();
+    assert!(app.copy_selected_text(0, &ctx), "the copy starts");
+    let mut copied = None;
+    for _ in 0..500 {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.finish_document_copy(ui.ctx()));
+        out.textures_delta.clear();
+        copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+        if copied.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(copied.as_deref(), Some("lpha one\nBravo two\nC"));
+}
+
+/// Review of #5017: Redact refuses a selection across a page whose text could not be read,
+/// rather than leave that page unmarked, and says why; markup tools mark the readable pages.
+#[test]
+fn redaction_refuses_a_selection_over_an_unreadable_page() {
+    let mut app = PiDFApp::new();
+    app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
+    let info = app.session.get(app.views[0].id).unwrap().info.clone();
+    let v = &mut app.views[0];
+    v.texts.insert(0, Arc::new(line_text("abc")));
+    v.texts.insert(2, Arc::new(line_text("ghi")));
+    v.text_failed.insert(1);
+    let sel = Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 2, head_x: None } };
+    v.selection = Some(sel);
+    assert!(v.selection_has_unreadable_page());
+    assert_eq!(v.tool_marks(QuickTool::Redact, true, None, true, &info), ToolMarks::Unreadable);
+    let pages = |m: ToolMarks| match m {
+        ToolMarks::Marks(m, _) => m.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+        other => panic!("marks expected, got {other:?}"),
+    };
+    let highlight = QuickTool::Comment(comments::CommentTool::Highlight);
+    assert_eq!(pages(v.tool_marks(highlight, true, None, false, &info)), [0, 2], "a highlight has nothing to hide");
+    // Redact ▸ Mark on it: nothing marked, the selection kept, and the reason given.
+    app.views[0].selection = Some(sel);
+    assert!(app.execute("redact.mark"));
+    let doc = app.session.get(app.views[0].id).unwrap();
+    assert_eq!(doc.redaction_marks(), 0, "no partial redaction");
+    assert_eq!(app.views[0].selection, Some(sel), "still selected");
+    assert!(app.toast.as_ref().is_some_and(|(t, _)| t.contains("could not be read")), "{:?}", app.toast);
+}
+
+/// Review of #5017: a marking tool that finishes a selection while a page it covers is still
+/// to be read marks it once that page is read, from one of its pages, unless the selection or
+/// the tool changed meanwhile.
+#[test]
+fn a_marking_tool_waits_for_the_selections_pages() {
+    let info = thumbnail_info(3);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.texts.insert(0, Arc::new(line_text("abc")));
+    v.texts.insert(2, Arc::new(line_text("ghi")));
+    let sel = Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 2, head_x: None } };
+    v.selection = Some(sel);
+    let tool = QuickTool::Comment(comments::CommentTool::Underline);
+    assert_eq!(v.tool_marks(tool, true, Some(0), false, &info), ToolMarks::None, "page 2 is not read yet");
+    assert_eq!(v.tool_marks(tool, false, Some(0), false, &info), ToolMarks::None, "still waiting");
+    v.texts.insert(1, Arc::new(line_text("def")));
+    // Asked from a page it doesn't cover, it keeps waiting; from one it covers, all of it, once.
+    let mut w = DocView::new(DocId(2), &thumbnail_info(4), ViewDefaults::default());
+    w.texts = v.texts.clone();
+    w.selection = Some(sel);
+    assert_eq!(w.tool_marks(tool, true, Some(3), false, &info), ToolMarks::None);
+    assert!(matches!(w.tool_marks(tool, false, Some(2), false, &info), ToolMarks::Marks(ref m, _) if m.len() == 3));
+    assert_eq!(w.tool_marks(tool, false, Some(2), false, &info), ToolMarks::None, "marked once");
+    assert!(matches!(v.tool_marks(tool, false, Some(1), false, &info), ToolMarks::Marks(ref m, _) if m.len() == 3));
+    // Another tool, or another selection, does not inherit the wait.
+    v.texts.remove(&1);
+    assert_eq!(v.tool_marks(tool, true, Some(0), false, &info), ToolMarks::None);
+    v.texts.insert(1, Arc::new(line_text("def")));
+    assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &info), ToolMarks::None, "another tool");
+    v.selection = Some(Selection::run(0, 0, 2));
+    assert_eq!(v.tool_marks(tool, false, Some(0), false, &info), ToolMarks::None, "another selection");
+    // Clearing the selection ends the wait.
+    v.selection = Some(sel);
+    v.texts.remove(&1);
+    assert_eq!(v.tool_marks(tool, true, Some(0), false, &info), ToolMarks::None);
+    v.clear_selection();
+    v.selection = Some(sel);
+    v.texts.insert(1, Arc::new(line_text("def")));
+    assert_eq!(v.tool_marks(tool, false, Some(0), false, &info), ToolMarks::None, "cleared");
+}
+
+/// Review of #5017: a wait ends as soon as the selection changes, so a new drag that passes back
+/// through the selection it was for doesn't mark that selection before the drag is let go.
+#[test]
+fn a_wait_ends_when_the_selection_changes() {
+    let info = thumbnail_info(3);
+    let mut v = DocView::new(DocId(1), &info, ViewDefaults::default());
+    v.texts.insert(0, Arc::new(line_text("abc")));
+    v.texts.insert(2, Arc::new(line_text("ghi")));
+    let sel = Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 2, head_x: None } };
+    v.selection = Some(sel);
+    let tool = QuickTool::Comment(comments::CommentTool::Underline);
+    assert_eq!(v.tool_marks(tool, true, Some(0), false, &info), ToolMarks::None, "page 2 is not read yet");
+    // A new drag starts elsewhere, page 2 is read, and the drag comes back to the same selection.
+    v.selection = Some(Selection::run(0, 0, 0));
+    assert_eq!(v.tool_marks(tool, false, Some(0), false, &info), ToolMarks::None);
+    v.texts.insert(1, Arc::new(line_text("def")));
+    v.selection = Some(sel);
+    assert_eq!(v.tool_marks(tool, false, Some(0), false, &info), ToolMarks::None, "not marked mid-drag");
+}
+
+/// Review of #5017 (FredApps): marks a tool is still waiting to make, for a page whose text has
+/// not arrived, never land on a page that changed or went away meanwhile. Deleting a page, or a
+/// change to a page the selection covers, ends the selection, and the wait goes with it.
+#[test]
+fn waiting_marks_are_dropped_when_their_pages_change() {
+    let mut app = PiDFApp::new();
+    app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
+    let id = app.views[0].id;
+    let info = |app: &PiDFApp| app.session.get(id).unwrap().info.clone();
+    let sel = Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 2, head_x: None } };
+    let wait = |app: &mut PiDFApp| {
+        let info = info(app);
+        let v = &mut app.views[0];
+        v.texts.clear();
+        v.texts.insert(0, Arc::new(line_text("abc")));
+        v.texts.insert(2, Arc::new(line_text("ghi")));
+        v.selection = Some(sel);
+        assert_eq!(v.tool_marks(QuickTool::Redact, true, Some(0), true, &info), ToolMarks::None, "waiting for page 2's text");
+    };
+    // Page 2 deleted while the marks wait.
+    wait(&mut app);
+    assert!(app.apply_edit(Edit::DeletePages { pages: vec![1] }));
+    let after = info(&app);
+    assert_eq!(after.pages.len(), 2);
+    let v = &mut app.views[0];
+    assert!(v.selection.is_none(), "a change to the document's pages ends the selection");
+    for p in 0..2 {
+        v.texts.insert(p, Arc::new(line_text("abc")));
+    }
+    // The old selection's glyph positions now name other pages: even made again, nothing is
+    // marked unless the tool finishes it again.
+    v.selection = Some(Selection { page: 0, span: Span::Run { anchor: 1, head: 1, head_page: 1, head_x: None } });
+    assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &after), ToolMarks::None, "the wait went with the selection");
+    let redactions = app.session.get(id).unwrap().redaction_marks();
+    assert_eq!(redactions, 0);
+    // A change to one page the selection covers (a comment added on it) ends it too.
+    let mut app = PiDFApp::new();
+    app.open_bytes("three.pdf", None, text_pages_pdf(&["Alpha one", "Bravo two", "Charlie three"])).unwrap();
+    let id = app.views[0].id;
+    wait(&mut app);
+    let note = Edit::AddAnnotation(pidf_engine::NewAnnotation {
+        page: 2,
+        shape: pidf_engine::Shape::Note { at: [10.0, 10.0], icon: pidf_engine::NoteIcon::Comment },
+        style: Default::default(),
+        contents: "x".into(),
+        author: String::new(),
+    });
+    assert!(app.apply_edit(note));
+    let now = info(&app);
+    let v = &mut app.views[0];
+    assert!(v.selection.is_none(), "a change to a page it covers ends the selection");
+    v.texts.insert(1, Arc::new(line_text("def")));
+    v.texts.insert(2, Arc::new(line_text("ghi")));
+    v.selection = Some(sel);
+    assert_eq!(v.tool_marks(QuickTool::Redact, false, Some(0), true, &now), ToolMarks::None, "nothing marked");
+    assert_eq!(app.session.get(id).unwrap().redaction_marks(), 0);
 }

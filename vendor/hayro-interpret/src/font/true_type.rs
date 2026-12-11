@@ -2,8 +2,8 @@ use crate::font::blob::{CffFontBlob, OpenTypeFontBlob};
 use crate::font::generated::{glyph_names, mac_os_roman, mac_roman, standard, win_ansi};
 use crate::font::standard_font::StandardKind;
 use crate::font::{
-    Encoding, FallbackFontQuery, FontFlags, glyph_name_to_text, glyph_name_to_unicode, read_to_unicode,
-    strip_subset_prefix, unicode_from_name,
+    Encoding, FallbackFontQuery, FontFlags, glyph_name_to_text, glyph_name_to_unicode,
+    normalized_glyph_name, read_to_unicode, strip_subset_prefix, unicode_from_name,
 };
 use crate::util::OptionLog;
 use crate::{CMapResolverFn, CacheKey, FontResolverFn};
@@ -19,6 +19,7 @@ use skrifa::attribute::Style;
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::cmap::PlatformId;
 use skrifa::raw::tables::post::DEFAULT_GLYPH_NAMES;
+use crate::font::outline::{FontProgram, FontProgramKind};
 use skrifa::{GlyphId, MetadataProvider};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -101,6 +102,27 @@ impl TrueTypeFont {
         match &self.kind {
             Kind::Embedded(e) => Some(e.base_font.font_data()),
             Kind::Standard(_) => None,
+        }
+    }
+
+    /// PiDF patch (math extraction): the glyph name `/Encoding` gives `code`.
+    pub(crate) fn glyph_name(&self, code: u32) -> Option<String> {
+        let code = u8::try_from(code).ok()?;
+        match &self.kind {
+            Kind::Embedded(e) => e.code_to_name(code),
+            Kind::Standard(s) => s.code_to_ps_name(code),
+        }
+        .map(str::to_string)
+    }
+
+    /// PiDF patch (math extraction): the program, of whatever kind.
+    pub(crate) fn font_program(&self) -> FontProgram {
+        match &self.kind {
+            Kind::Embedded(e) => FontProgram {
+                kind: FontProgramKind::OpenType,
+                data: Some(e.base_font.font_data()),
+            },
+            Kind::Standard(_) => FontProgram { kind: FontProgramKind::Standard, data: None },
         }
     }
 
@@ -192,7 +214,7 @@ impl TrueTypeFont {
 
         match &self.kind {
             Kind::Embedded(e) => {
-                // PdfCraft patch (79): see `EmbeddedKind::symbolic_text`.
+                // PiDF patch (79): see `EmbeddedKind::symbolic_text`.
                 if let Some(text) = e.symbolic_text(code as u8) {
                     let mut chars = text.chars();
                     return Some(match (chars.next(), chars.next()) {
@@ -200,7 +222,7 @@ impl TrueTypeFont {
                         _ => BfString::String(text.to_string()),
                     });
                 }
-                // PdfCraft patch (#3169): a name outside the glyph list reads by the glyph list
+                // PiDF patch (#3169): a name outside the glyph list reads by the glyph list
                 // specification's full mapping (`f_i`, `hyphen.case`).
                 e.code_to_unicode_name(code as u8).and_then(|name| {
                     glyph_name_to_unicode(name)
@@ -233,10 +255,10 @@ struct EmbeddedKind {
     cached_mappings: RefCell<HashMap<u8, GlyphId>>,
     /// PostScript name from the PDF.
     postscript_name: Option<String>,
-    /// PdfCraft patch (79): the text each glyph's `post` table name stands for, for the names
+    /// PiDF patch (79): the text each glyph's `post` table name stands for, for the names
     /// that stand for any (`glyph_name_text`).
     text_names: HashMap<GlyphId, String>,
-    /// PdfCraft patch (101): whether the font may take the Mac OS Roman reading at all, worked out
+    /// PiDF patch (101): whether the font may take the Mac OS Roman reading at all, worked out
     /// once when it is loaded (`EmbeddedKind::mac_roman_name`).
     mac_roman_eligible: bool,
 }
@@ -245,7 +267,7 @@ impl EmbeddedKind {
     fn new(dict: &Dict<'_>) -> Option<Self> {
         let descriptor = dict.get::<Dict<'_>>(FONT_DESC).unwrap_or_default();
 
-        let font_flags = descriptor.get::<u32>(FLAGS).and_then(FontFlags::from_bits);
+        let font_flags = descriptor.get::<u32>(FLAGS).map(FontFlags::from_bits_truncate);
 
         let (widths, missing_width) = read_widths(dict, &descriptor)?;
         let (encoding, differences) = read_encoding(dict);
@@ -270,7 +292,7 @@ impl EmbeddedKind {
             .get::<Name<'_>>(BASE_FONT)
             .map(|n| strip_subset_prefix(n.as_str()).to_string());
 
-        // PdfCraft patch (101): the font names no base encoding, not even one this reader doesn't
+        // PiDF patch (101): the font names no base encoding, not even one this reader doesn't
         // know (which `read_encoding` reads as the built-in one), and isn't Symbol or ZapfDingbats,
         // whose built-in encodings aren't Latin (ISO 32000-2 §9.6.6.1). Both as the editor's
         // `unicode_map` decides them, Symbol and ZapfDingbats recognised by name as there.
@@ -324,7 +346,7 @@ impl EmbeddedKind {
             .or_else(|| standard::get(code))
     }
 
-    /// PdfCraft patch: the glyph name text extraction reads a code as. Without a base encoding
+    /// PiDF patch: the glyph name text extraction reads a code as. Without a base encoding
     /// a TrueType font's codes are read as WinAnsi, matching pdftotext's output, not as
     /// Standard: OCR engines write the text layer of a scan with WinAnsi codes and no
     /// `/Encoding`, and Standard has no name for ü, ö or ß and gives é (0xE9) as Ø. Glyph
@@ -333,11 +355,11 @@ impl EmbeddedKind {
         self.differences
             .get(&code)
             .map(|s| s.as_str())
-            // PdfCraft patch: an Annex D.2 alias code reads as the ordinary character; see
+            // PiDF patch: an Annex D.2 alias code reads as the ordinary character; see
             // `Encoding::text_alias`.
             .or_else(|| self.encoding.text_alias(code))
             .or_else(|| self.encoding.map_code(code))
-            // PdfCraft patch (101): see `EmbeddedKind::mac_roman_name`.
+            // PiDF patch (101): see `EmbeddedKind::mac_roman_name`.
             .or_else(|| self.mac_roman_name(code))
             // The last resort reads the code as WinAnsi whatever the font said, so it takes the
             // same aliasing.
@@ -345,11 +367,11 @@ impl EmbeddedKind {
             .or_else(|| win_ansi::get(code))
     }
 
-    /// PdfCraft patch (79): a symbolic font without an encoding selects its glyphs through its
+    /// PiDF patch (79): a symbolic font without an encoding selects its glyphs through its
     /// own `cmap`, so its codes need not mean anything in WinAnsi. FrameMaker files distilled
     /// with Distiller 3 number them in the Macintosh glyph order, 29 below ASCII, and read as
     /// WinAnsi `Solid` came out as `6ROLG` (#3962). The name the `post` table gives the glyph the
-    /// code selects says what it is, as MuPDF reads it, and as pdfcraft-fonts reads it for the
+    /// code selects says what it is, as MuPDF reads it, and as pidf-fonts reads it for the
     /// editor. `None` when the font is non-symbolic, has an encoding or a `/Differences` entry
     /// for the code, selects no glyph for it, or names it with no text: the code is then read as
     /// before.
@@ -372,6 +394,133 @@ impl EmbeddedKind {
         self.base_font.outline_glyph(glyph)
     }
 
+    fn map_unicode_in_cmap(&self, c: char) -> Option<GlyphId> {
+        let cmap = self.base_font.font_ref().cmap().ok()?;
+        let mut glyph = None;
+
+        for record in cmap.encoding_records() {
+            if record.platform_id() == PlatformId::Windows
+                && matches!(record.encoding_id(), 1 | 10)
+                && let Ok(subtable) = record.subtable(cmap.offset_data())
+            {
+                glyph = glyph
+                    .or_else(|| subtable.map_codepoint(c))
+                    .filter(|g| *g != GlyphId::NOTDEF);
+            }
+        }
+
+        if glyph.is_none() {
+            for record in cmap.encoding_records() {
+                if record.platform_id() == PlatformId::Unicode
+                    && let Ok(subtable) = record.subtable(cmap.offset_data())
+                {
+                    glyph = glyph
+                        .or_else(|| subtable.map_codepoint(c))
+                        .filter(|g| *g != GlyphId::NOTDEF);
+                }
+            }
+        }
+
+        glyph
+    }
+
+    fn map_macintosh_cmap(&self, name: &str, unicode_char: Option<char>) -> Option<GlyphId> {
+        let cmap = self.base_font.font_ref().cmap().ok()?;
+        let mut glyph = None;
+        for record in cmap.encoding_records() {
+            if record.platform_id() == PlatformId::Macintosh
+                && record.encoding_id() == 0
+                && let Ok(subtable) = record.subtable(cmap.offset_data())
+            {
+                glyph = glyph.or_else(|| {
+                    mac_os_roman::get_inverse(name)
+                        .or_else(|| mac_roman::get_inverse(name))
+                        .or_else(|| {
+                            unicode_char
+                                .and_then(glyph_names::get_reverse)
+                                .and_then(|agl| {
+                                    mac_os_roman::get_inverse(agl)
+                                        .or_else(|| mac_roman::get_inverse(agl))
+                                })
+                        })
+                        .and_then(|c| subtable.map_codepoint(c))
+                        .filter(|g| *g != GlyphId::NOTDEF)
+                });
+            }
+        }
+        glyph
+    }
+
+    fn map_name(&self, lookup: &str) -> Option<GlyphId> {
+        let exact_name = self
+            .glyph_names
+            .get(lookup)
+            .copied()
+            .filter(|g| *g != GlyphId::NOTDEF);
+        let exact_unicode = glyph_names::get(lookup)
+            .and_then(|n| n.chars().next())
+            .or_else(|| unicode_from_name(lookup));
+
+        let mut glyph =
+            if glyph_names::get(lookup).is_some_and(|name| name.chars().nth(1).is_some()) {
+                exact_name
+                    .or_else(|| exact_unicode.and_then(|c| self.map_unicode_in_cmap(c)))
+                    .or_else(|| self.map_macintosh_cmap(lookup, exact_unicode))
+            } else {
+                exact_unicode
+                    .and_then(|c| self.map_unicode_in_cmap(c))
+                    .or_else(|| self.map_macintosh_cmap(lookup, exact_unicode))
+                    .or_else(|| exact_name)
+            };
+
+        if glyph.is_none() {
+            let base_lookup = if !lookup.starts_with('.') {
+                lookup.split('.').next().unwrap_or(lookup)
+            } else {
+                lookup
+            };
+            let unicode_char = exact_unicode.or_else(|| {
+                glyph_names::get(base_lookup)
+                    .and_then(|n| n.chars().next())
+                    .or_else(|| unicode_from_name(base_lookup))
+            });
+            if base_lookup != lookup {
+                glyph = unicode_char
+                    .and_then(|c| self.map_unicode_in_cmap(c))
+                    .or_else(|| self.map_macintosh_cmap(base_lookup, unicode_char));
+            }
+            if glyph.is_none() {
+                glyph = self
+                    .glyph_names
+                    .get(base_lookup)
+                    .copied()
+                    .or_else(|| {
+                        self.glyph_names
+                            .get(normalized_glyph_name(base_lookup))
+                            .copied()
+                    })
+                    .or_else(|| {
+                        unicode_char
+                            .and_then(glyph_names::get_reverse)
+                            .and_then(|agl| self.glyph_names.get(agl).copied())
+                    })
+                    .or_else(|| {
+                        unicode_char.and_then(|c| {
+                            let cp = c as u32;
+                            self.glyph_names
+                                .get(&format!("uni{cp:04X}"))
+                                .or_else(|| self.glyph_names.get(&format!("u{cp:04X}")))
+                                .copied()
+                        })
+                    })
+                    .or_else(|| glyph_num_string(base_lookup).map(GlyphId::new))
+                    .filter(|g| *g != GlyphId::NOTDEF);
+            }
+        }
+
+        glyph
+    }
+
     fn map_code(&self, code: u8) -> GlyphId {
         if let Some(glyph) = self.cached_mappings.borrow().get(&code) {
             return *glyph;
@@ -384,54 +533,22 @@ impl EmbeddedKind {
                 .unwrap_or(GlyphId::NOTDEF);
         }
 
+        // PiDF patch: keep glyph selection separate from text extraction. Symbolic
+        // TrueType fonts ignore Encoding (ISO 32000-1 9.6.6.4); ToUnicode supplies text
+        // semantics (9.10), not an alternate glyph. Extend only the existing name lookup
+        // with Unicode cmap records and post-name aliases. Keep the raw symbolic fallback
+        // and the CFF path unchanged until affected source files justify a different policy.
         let mut glyph = None;
-
         if self.is_non_symbolic() {
             let Some(lookup) = self.code_to_name(code) else {
                 return GlyphId::NOTDEF;
             };
-
-            if let Ok(cmap) = self.base_font.font_ref().cmap() {
-                for record in cmap.encoding_records() {
-                    if record.platform_id() == PlatformId::Windows
-                        && record.encoding_id() == 1
-                        && let Ok(subtable) = record.subtable(cmap.offset_data())
-                    {
-                        glyph = glyph.or_else(|| {
-                            glyph_names::get(lookup)
-                                .map(|n| n.to_string())
-                                .or_else(|| unicode_from_name(lookup).map(|n| n.to_string()))
-                                .and_then(|n| n.chars().next())
-                                .and_then(|c| subtable.map_codepoint(c))
-                                .filter(|g| *g != GlyphId::NOTDEF)
-                        });
-                    }
-                }
-
-                for record in cmap.encoding_records() {
-                    if record.platform_id() == PlatformId::Macintosh
-                        && record.encoding_id() == 0
-                        && let Ok(subtable) = record.subtable(cmap.offset_data())
-                    {
-                        glyph = glyph.or_else(|| {
-                            mac_os_roman::get_inverse(lookup)
-                                .or_else(|| mac_roman::get_inverse(lookup))
-                                .and_then(|c| subtable.map_codepoint(c))
-                                .filter(|g| *g != GlyphId::NOTDEF)
-                        });
-                    }
-                }
-            }
-
-            if glyph.is_none() {
-                if let Some(gid) = self.glyph_names.get(lookup) {
-                    glyph = Some(*gid);
-                } else if let Some(gid) = glyph_num_string(lookup) {
-                    glyph = Some(GlyphId::new(gid));
-                }
+            // An explicit .notdef is a mapping, not permission to draw the raw code.
+            if lookup != ".notdef" {
+                glyph = self.map_name(lookup);
             }
         } else if let Ok(cmap) = self.base_font.font_ref().cmap() {
-            // PdfCraft patch (#4156): the Windows (3, 0) subtable comes first, and the (1, 0) one
+            // PiDF patch (#4156): the Windows (3, 0) subtable comes first, and the (1, 0) one
             // only for codes it doesn't map (ISO 32000-2 §9.6.5.4: "If the font contains a (3, 0)
             // subtable" it is used; "Otherwise, if the font contains a (1, 0) subtable"). The
             // records are listed by platform ID, so Macintosh came before Windows and a wrong
@@ -471,7 +588,7 @@ impl EmbeddedKind {
         glyph
     }
 
-    /// PdfCraft patch (101): the Mac OS Roman glyph name a code of a symbolic font without an
+    /// PiDF patch (101): the Mac OS Roman glyph name a code of a symbolic font without an
     /// encoding or glyph names reads as, when two things say the code is Mac OS Roman:
     ///
     /// - its Macintosh Roman (1, 0) `cmap` subtable selects the glyph the code draws. ISO
@@ -553,7 +670,7 @@ pub(crate) enum Width {
     Missing,
 }
 
-/// PdfCraft patch (79): the text a glyph name stands for, by the rules of the Adobe Glyph List
+/// PiDF patch (79): the text a glyph name stands for, by the rules of the Adobe Glyph List
 /// specification (ISO 32000-2 §9.10.2): drop any suffix from the first `.` (`a.ss01` is `a`),
 /// then each `_`-separated component is a list name, `uni` and groups of exactly four
 /// uppercase hex digits, or `u` and four to six. A value in the surrogate range or past
@@ -594,7 +711,7 @@ pub(crate) fn read_widths(dict: &Dict<'_>, descriptor: &Dict<'_>) -> Option<(Vec
     let missing_width = descriptor.get::<f32>(MISSING_WIDTH).unwrap_or(0.0);
 
     if let (Some(fc), Some(lc), Some(w)) = (first_char, last_char, widths_arr) {
-        // PdfCraft patch: simple-font codes are single bytes, so only codes up to 255 get an
+        // PiDF patch: simple-font codes are single bytes, so only codes up to 255 get an
         // entry (one per code below /FirstChar was pushed: 4294967295 asked for 34 GB). An
         // entry that isn't a number leaves its code missing instead of ending the array, and a
         // /LastChar below /FirstChar means no widths rather than no font.
@@ -658,7 +775,7 @@ pub(crate) fn read_encoding(dict: &Dict<'_>) -> (Encoding, HashMap<u8, String>) 
                         if let Ok(code) = code.try_into() {
                             map.insert(code, name.as_str().to_string());
                         }
-                        code += 1;
+                        code = code.saturating_add(1);
                     }
                     _ => {}
                 }
@@ -681,7 +798,7 @@ pub(crate) fn read_encoding(dict: &Dict<'_>) -> (Encoding, HashMap<u8, String>) 
 mod tests {
     use super::glyph_name_text;
 
-    /// PdfCraft patch (79): glyph names read by the glyph list specification's rules.
+    /// PiDF patch (79): glyph names read by the glyph list specification's rules.
     #[test]
     fn glyph_names_read_by_the_adobe_glyph_list_rules() {
         for (name, expected) in [
@@ -710,7 +827,7 @@ mod tests {
             "u0000041",
             "u004G",
             "a_EMquad",
-            // PdfCraft patch (79): the glyph list specification's hex digits are uppercase only.
+            // PiDF patch (79): the glyph list specification's hex digits are uppercase only.
             "uni20ac",
             "uni004100e9",
             "u1f600",

@@ -1,6 +1,6 @@
 # MCP conventions
 
-Start explicitly with `pdfcraft-cli mcp [--root DIR] [--compact] [--automation-read-root DIR] [--automation-write-root DIR]`. The server uses JSON lines on
+Start explicitly with `pidf-cli mcp [--root DIR] [--compact] [--automation-read-root DIR] [--automation-write-root DIR]`. The server uses JSON lines on
 stdin/stdout, opens no port, and stops on EOF. `--root` confines all reads and writes, including
 commands invoked through the common tools. Logs stay on stderr.
 
@@ -14,11 +14,11 @@ From the repository root, with Rust 1.95+ and a native linker installed
 (see [development](development.md) for build and environment notes):
 
 ```sh
-cargo install --path apps/pdfcraft-cli --locked
+cargo install --path apps/pidf-cli --locked
 # POSIX shells, for Cargo's default install location:
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-pdfcraft-cli --help
-pdfcraft-cli mcp --help
+pidf-cli --help
+pidf-cli mcp --help
 ```
 
 The default features include MCP; do not pass `--no-default-features` for this use.
@@ -33,23 +33,23 @@ the client after changing its environment.
 Register the installed command explicitly (replace `/work/project` with an existing folder):
 
 ```sh
-claude mcp add pdfcraft -- pdfcraft-cli mcp --root /work/project
+claude mcp add pidf -- pidf-cli mcp --root /work/project
 ```
 
 Other MCP clients can use this bare-name configuration:
 
 ```json
-{"mcpServers":{"pdfcraft":{"command":"pdfcraft-cli","args":["mcp","--root","/work/project"]}}}
+{"mcpServers":{"pidf":{"command":"pidf-cli","args":["mcp","--root","/work/project"]}}}
 ```
 
-Linux `.deb` and `.rpm` packages already install `/usr/bin/pdfcraft-cli`; those users
+Linux `.deb` and `.rpm` packages already install `/usr/bin/pidf-cli`; those users
 can skip the source install. The [downloads list](../README.md#downloads) also includes
 standalone Linux CLI tarballs and a macOS CLI zip; unpack and copy the executable into
 a directory on the client's `PATH`. Installing does not start or register a server:
 MCP remains opt-in and uses stdio only.
 
 If a client reports `ENOENT` or "Executable not found in $PATH", verify the install with
-`command -v pdfcraft-cli` (PowerShell: `Get-Command pdfcraft-cli`) in the client's
+`command -v pidf-cli` (PowerShell: `Get-Command pidf-cli`) in the client's
 environment. If that environment cannot be changed, set JSON `command` to the absolute
 installed binary path, not a literal `~` or `$HOME` expression. Avoid symlinks into
 `target/release`: cleaning the build directory breaks them. A source build alone does
@@ -58,16 +58,15 @@ not put the CLI on `PATH`.
 ## Confining file access
 
 ```sh
-pdfcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+pidf-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 ```json
-{"mcpServers": {"pdfcraft": {"command": "pdfcraft-cli",
+{"mcpServers": {"pidf": {"command": "pidf-cli",
   "args": ["mcp", "--automation-read-root", "/work/project", "--automation-write-root", "/work/project/out"]}}}
 ```
 
-The two flags (VectorCraft, PhotoCraft and the other Craft apps take the same ones, so one client
-config works across the suite) keep the agent to the folders you give it:
+The two flags keep the agent to the folders you give it:
 
 - Every file a tool reads must lie inside the **read root**: `doc_open`, `page_insert_file`,
   `page_replace`, `doc_combine` and `doc_create_multiple` inputs, `doc_create` images, stamp,
@@ -103,7 +102,7 @@ config works across the suite) keep the agent to the folders you give it:
 - `--root DIR` still works and can be combined with these flags. Both then apply: a path must be
   inside `--root` and inside the matching automation root.
 
-`pdfcraft-cli mcp` always runs the session in its own process (there is no flag to connect it to a
+`pidf-cli mcp` always runs the session in its own process (there is no flag to connect it to a
 running app), so the roots cover every server it starts. The desktop app is not confined by them.
 
 What the roots do not cover: tools that take no path still read and change the open documents, and
@@ -126,6 +125,11 @@ software on the computer.
 | `command_batch` | `steps: [{id, params?}]`, `stop_on_error?` (default true) |
 | `doc_inspect` | `doc?`; one document's info or `{documents: [...]}` for the session |
 | `render_preview` | `doc?`, `page?` (1-based, default 1), `max_side?` (1–4096, default 1024) |
+
+Interface themes and layout presets (`ui_theme_get`, `ui_theme_validate`, `ui_theme_set`,
+`ui_preset_save`, `ui_preset_list`, `ui_preset_apply`) are task tools like the rest: they read and
+write theme and preset files inside the roots, and never connect to a running app
+([docs/themes.md](themes.md)).
 
 All existing task tools remain available. Compact mode lists these five tools alongside its
 existing core set and `tool_search` / `tool_call`. There are no legacy-name aliases. The full
@@ -150,8 +154,8 @@ harmlessly ignored; the server does not provide background export progress or ca
 
 ## Resources and protocol versions
 
-`pdfcraft://document` returns the session's document information (as `doc_inspect` without
-arguments), including an empty `documents` array before any PDF is opened. `pdfcraft://commands`
+`pidf://document` returns the session's document information (as `doc_inspect` without
+arguments), including an empty `documents` array before any PDF is opened. `pidf://commands`
 returns the command catalog (as `command_list`). Existing per-document info, text and page-image
 resources and their templates are preserved.
 

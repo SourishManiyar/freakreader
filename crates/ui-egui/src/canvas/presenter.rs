@@ -12,8 +12,8 @@
 //! display time waits at most `MAX_DISPLAY`.
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, TextureHandle, pos2};
-use pdfcraft_render::transition::{self, Effect, Piece};
-use pdfcraft_render::{DocInfo, PageTransition};
+use pidf_render::transition::{self, Effect, Piece};
+use pidf_render::{DocInfo, PageTransition};
 
 use super::{DocView, PageLayout};
 
@@ -127,7 +127,9 @@ pub(super) fn frame(
     let arriving = view.presenter.turn.as_ref().map(|t| t.to_page);
     if showing != Some(page) && arriving != Some(page) {
         // A new page: play its transition from the page before, when there is one to play.
-        let plays = animates && view.layout == PageLayout::Single && view.rotation == 0;
+        // Not while scrolling: full screen that keeps a continuous display (Fill screen off,
+        // #4273) moves between pages by scrolling, with no page to turn from.
+        let plays = animates && view.layout == PageLayout::Single && !view.continuous && view.rotation == 0;
         let turn = showing.or(arriving).filter(|_| plays).and_then(|from_page| {
             let (effect, seconds) = entry(info, page).and_then(effect_of)?;
             let from = view.pages.get(&from_page)?.tex.clone();
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn only_a_visible_effect_with_a_length_plays() {
-        use pdfcraft_render::TransitionStyle;
+        use pidf_render::TransitionStyle;
         let t = |style, duration| PageTransition {
             page: 1,
             style,

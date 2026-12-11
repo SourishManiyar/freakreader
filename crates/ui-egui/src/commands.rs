@@ -1,14 +1,14 @@
-//! What each registered command does in this frontend (`pdfcraft_engine::commands` says
+//! What each registered command does in this frontend (`pidf_engine::commands` says
 //! what it is called, where it appears, which key runs it and when it is enabled).
 //!
 //! Menus, keyboard shortcuts, the palette, the tool panels and automation (`set_option`, and
-//! the control channel later) all call `PdfCraftApp::execute`.
+//! the control channel later) all call `PiDFApp::execute`.
 
-use pdfcraft_engine::Edit;
-use pdfcraft_engine::commands::{self, COMMANDS, CommandSpec, Shortcut};
+use pidf_engine::Edit;
+use pidf_engine::commands::{self, COMMANDS, CommandSpec, Shortcut};
 
 use crate::{
-    Dialog, Mode, PdfCraftApp, PropsTab, RightPanel, SaveTarget,
+    Dialog, Mode, PiDFApp, PropsTab, RightPanel, SaveTarget,
     theme::{ThemeKind, ThemePreference},
 };
 
@@ -79,7 +79,7 @@ pub(crate) fn command_tip(ctx: &egui::Context, template: &str, id: &str) -> Stri
     crate::i18n::fmt(template, &[("key", &command_shortcut_label(ctx, id))])
 }
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// Whether a registered command can run now. The engine judges the document (security,
     /// contents, undo history); view state it can't see is checked here.
     pub(crate) fn command_enabled(&self, spec: &CommandSpec) -> bool {
@@ -93,16 +93,16 @@ impl PdfCraftApp {
             || spec.needs == commands::Needs::Undo && self.page_typing_unapplied()
             || spec.needs == commands::Needs::Redo && self.open_box_can_redo())
             && (spec.id != "edit.copy"
-                || self
-                    .active
-                    .and_then(|i| self.views.get(i))
-                    .is_some_and(|v| !v.organize && (v.all_text || v.selected_text().is_some_and(|t| !t.is_empty()))))
+                || self.active.and_then(|i| self.views.get(i)).is_some_and(|v| {
+                    !v.organize && (v.all_text || v.selection_waits_for_text().is_some() || v.selected_text().is_some_and(|t| !t.is_empty()))
+                }))
             && (spec.needs != commands::Needs::TwoPageView || self.active.and_then(|i| self.views.get(i)).is_some_and(crate::DocView::cover_applies))
             && match spec.id {
                 "comment.copy" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| v.comments.selected.is_some()),
                 "comment.paste" => self.comment_clipboard.is_some(),
                 "view.previous_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.back.is_empty()),
                 "view.next_view" => self.active.and_then(|i| self.views.get(i)).is_some_and(|v| !v.forward.is_empty()),
+                "view.layout_preset.undo" => self.preset_undo.is_some(),
                 _ => true,
             }
     }
@@ -113,7 +113,7 @@ impl PdfCraftApp {
     /// Last-resort guard (AGENTS.md §4): a command that panics is reported and the app, with its
     /// open documents, keeps running. Edits are applied to a copy, so the document is unchanged.
     pub fn execute(&mut self, id: &str) -> bool {
-        let done = match pdfcraft_engine::guard(|| self.execute_unguarded(id)) {
+        let done = match pidf_engine::guard(|| self.execute_unguarded(id)) {
             Ok(done) => done,
             Err(m) => {
                 // A command stopped part way through closing or replacing a tab must not leave
@@ -140,10 +140,10 @@ impl PdfCraftApp {
             }
             commands::Needs::Marks(k) if self.active.is_some() => {
                 let kind = match k {
-                    pdfcraft_engine::MarkKind::HeaderFooter => tl!("header or footer"),
-                    pdfcraft_engine::MarkKind::Watermark => tl!("watermark"),
-                    pdfcraft_engine::MarkKind::Background => tl!("background"),
-                    pdfcraft_engine::MarkKind::PrinterMarks => tl!("printer marks"),
+                    pidf_engine::MarkKind::HeaderFooter => tl!("header or footer"),
+                    pidf_engine::MarkKind::Watermark => tl!("watermark"),
+                    pidf_engine::MarkKind::Background => tl!("background"),
+                    pidf_engine::MarkKind::PrinterMarks => tl!("printer marks"),
                 };
                 crate::i18n::fmt(tl!("This document has no {kind} to change"), &[("kind", kind)])
             }
@@ -164,6 +164,7 @@ impl PdfCraftApp {
             commands::Needs::Copying if self.active.is_some() => crate::copy_refused().to_string(),
             commands::Needs::Printing if self.active.is_some() => crate::print_refused().to_string(),
             commands::Needs::TwoPageView if self.active.is_some() => tl!("Switch to two-page view first to show the cover page").to_string(),
+            _ if spec.id == "view.layout_preset.undo" => tl!("No layout preset has been applied").to_string(),
             _ => tl!("Open a document first").to_string(),
         }
     }
@@ -230,8 +231,8 @@ impl PdfCraftApp {
                     self.notify_tr("Security will be removed when you save");
                 }
             }
-            link if pdfcraft_engine::links::for_command(link).is_some() => {
-                if let Some(l) = pdfcraft_engine::links::for_command(link) {
+            link if pidf_engine::links::for_command(link).is_some() => {
+                if let Some(l) = pidf_engine::links::for_command(link) {
                     self.open_url(l.url);
                 }
             }
@@ -262,7 +263,6 @@ impl PdfCraftApp {
             "optimize.reduce" => self.reduce_file_size(),
             "help.shortcuts" => self.dialog = Some(Dialog::Shortcuts),
             "help.about" => self.dialog = Some(Dialog::About),
-            "help.check_updates" => self.check_for_updates(),
             _ => return None,
         }
         Some(true)
@@ -346,6 +346,7 @@ impl PdfCraftApp {
                     None => self.apply_full_screen(on),
                 }
             }
+            "view.dark_mode" => self.set_dark_documents(!self.dark_documents()),
             "view.read_mode" => self.switch_mode(if self.mode == Mode::Read { Mode::AllTools } else { Mode::Read }, false),
             "view.split" => self.toggle_split(),
             crate::viewer_prefs::TOGGLE => self.toggle_interface(),
@@ -364,6 +365,13 @@ impl PdfCraftApp {
             "view.theme.system" => self.set_theme_preference(ThemePreference::System),
             "view.theme.light" => self.set_theme_preference(ThemePreference::Light),
             "view.theme.dark" => self.set_theme_preference(ThemePreference::Dark),
+            "view.layout_preset.undo" => {
+                if let Some(name) = self.preset_undo.as_ref().map(|u| u.name.clone())
+                    && self.undo_preset()
+                {
+                    self.notify_fmt("Put back the settings {name} changed", &[("name", &name)]);
+                }
+            }
             "view.fit_visible" => {
                 if let Some(i) = self.active
                     && let Err(e) = self.fit_visible(i)
@@ -404,7 +412,8 @@ impl PdfCraftApp {
                 }
             }
             "bookmark.add" => self.bookmark_action(crate::panels::BmAction::New),
-            "bookmark.from_structure" => self.bookmark_action(crate::panels::BmAction::FromStructure),
+            "bookmark.create_toc" => self.bookmark_action(crate::panels::BmAction::CreateToc),
+            "bookmark.edit_list" => self.bookmark_action(crate::panels::BmAction::EditList),
             "bookmark.from_text_styles" => self.bookmark_action(crate::panels::BmAction::FromTextStyles),
             "page.organize" => {
                 if let Some(v) = active.and_then(|i| self.views.get_mut(i)) {
@@ -457,6 +466,10 @@ impl PdfCraftApp {
                 self.boxes_draft.seeded = None;
                 self.dialog = Some(Dialog::PageBoxes);
             }
+            "page.split_spreads" => {
+                self.spreads_draft.seeded = false;
+                self.dialog = Some(Dialog::SplitSpreads);
+            }
             "page.extract" => self.open_extract_dialog(),
             "page.rotate_dialog" => {
                 if let Some(i) = active {
@@ -491,17 +504,27 @@ impl PdfCraftApp {
                 if self.right.is_none() && !self.comments_panel_closed {
                     self.choose_right_panel(Some(RightPanel::Comments));
                 }
-                // A text selection made before picking a markup tool is marked right away.
+                // A text selection made before picking a markup tool is marked right away, on
+                // every page it covers, in one undo step.
                 if let (Some(kind), Some(i)) = (tool.markup(), active)
                     && let Some(doc) = self.session.get(self.views[i].id)
                 {
-                    let info = &doc.info;
-                    if let Some((page, quads)) = self.views[i].selection_quads(info) {
-                        self.views[i].clear_selection();
-                        let style = self.comment_prefs.style(tool);
-                        let author = self.comment_prefs.author.clone();
-                        let shape = pdfcraft_engine::Shape::TextMarkup { kind, quads };
-                        self.apply_edit(Edit::AddAnnotation(pdfcraft_engine::NewAnnotation { page, shape, style, contents: String::new(), author }));
+                    // Pages still to be read are marked when they are, by the tool now picked.
+                    let tool_now = self.quick_tool;
+                    if let crate::canvas::ToolMarks::Marks(marks, head) = self.views[i].tool_marks(tool_now, true, None, false, &doc.info) {
+                        let edits: Vec<Edit> = marks
+                            .into_iter()
+                            .map(|(page, quads)| {
+                                let style = self.comment_prefs.style(tool);
+                                let author = self.comment_prefs.author.clone();
+                                let shape = pidf_engine::Shape::TextMarkup { kind, quads };
+                                Edit::AddAnnotation(pidf_engine::NewAnnotation { page, shape, style, contents: String::new(), author })
+                            })
+                            .collect();
+                        if let Some(edit) = self.views[i].selection_marks_edit(edits, head) {
+                            self.views[i].clear_selection();
+                            self.apply_edit(edit);
+                        }
                     }
                 }
             }
@@ -514,7 +537,7 @@ impl PdfCraftApp {
             | "edit.header_footer.update"
             | "edit.watermark.update"
             | "edit.background.update" => {
-                use pdfcraft_engine::MarkKind as K;
+                use pidf_engine::MarkKind as K;
                 let kind = if id.starts_with("edit.header_footer") {
                     K::HeaderFooter
                 } else if id.starts_with("edit.watermark") {
@@ -536,11 +559,11 @@ impl PdfCraftApp {
                 }
                 self.marks_draft.focused_box = 5;
                 self.marks_draft.preview = None;
-                self.dialog = Some(Dialog::Marks(pdfcraft_engine::MarkKind::HeaderFooter));
+                self.dialog = Some(Dialog::Marks(pidf_engine::MarkKind::HeaderFooter));
             }
             "prepress.marks" => self.dialog = Some(Dialog::PrinterMarks),
             "edit.header_footer.remove" | "edit.watermark.remove" | "edit.background.remove" | "prepress.marks.remove" => {
-                use pdfcraft_engine::MarkKind as K;
+                use pidf_engine::MarkKind as K;
                 let kind = match id {
                     "edit.header_footer.remove" => K::HeaderFooter,
                     "edit.watermark.remove" => K::Watermark,
@@ -591,6 +614,10 @@ impl PdfCraftApp {
             "comment.export" => self.export_data_dialog(true, false),
             "comment.summarize" => self.dialog = Some(Dialog::SummarizeComments),
             "edit.column_select" => self.quick_tool = crate::QuickTool::ColumnSelect,
+            "edit.recognize_area" => {
+                self.quick_tool = crate::QuickTool::RecognizeArea;
+                self.notify_tr("Drag a rectangle around the text to recognise. Esc to finish.");
+            }
             "edit.snapshot" => {
                 self.quick_tool = crate::QuickTool::Snapshot;
                 self.notify_tr("Drag a rectangle around the area to copy");
@@ -618,10 +645,10 @@ impl PdfCraftApp {
                     }
                 }
             }
-            "export.docx" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Docx),
-            "export.pptx" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Pptx),
-            "export.html" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Html),
-            "export.rtf" => self.export_office_dialog(pdfcraft_engine::compare::OfficeFormat::Rtf),
+            "export.docx" => self.export_office_dialog(pidf_engine::compare::OfficeFormat::Docx),
+            "export.pptx" => self.export_office_dialog(pidf_engine::compare::OfficeFormat::Pptx),
+            "export.html" => self.export_office_dialog(pidf_engine::compare::OfficeFormat::Html),
+            "export.rtf" => self.export_office_dialog(pidf_engine::compare::OfficeFormat::Rtf),
             "ocr.enhance_camera" => {
                 // The corners start on the document's edges when they can be found, else
                 // inset on the current page (camera_ui::page_input).
@@ -670,9 +697,9 @@ impl PdfCraftApp {
             }
             "form.tab_order.row" | "form.tab_order.column" | "form.tab_order.structure" => {
                 let order = match id {
-                    "form.tab_order.row" => pdfcraft_engine::TabOrder::Row,
-                    "form.tab_order.column" => pdfcraft_engine::TabOrder::Column,
-                    _ => pdfcraft_engine::TabOrder::Structure,
+                    "form.tab_order.row" => pidf_engine::TabOrder::Row,
+                    "form.tab_order.column" => pidf_engine::TabOrder::Column,
+                    _ => pidf_engine::TabOrder::Structure,
                 };
                 let n = active.and_then(|i| self.session.get(self.views[i].id)).map_or(0, |d| d.info.pages.len());
                 self.apply_edit(Edit::SetTabOrder { pages: (0..n).collect(), order });
@@ -761,7 +788,7 @@ impl PdfCraftApp {
             }
             "a11y.report" => self.show_accessibility_report(),
             "a11y.autotag" => {
-                if self.apply_edit(pdfcraft_engine::Edit::AutoTagText) {
+                if self.apply_edit(pidf_engine::Edit::AutoTagText) {
                     self.choose_right_panel(Some(RightPanel::Tags));
                 }
             }
@@ -773,15 +800,26 @@ impl PdfCraftApp {
                 self.quick_tool = crate::QuickTool::Redact;
                 self.left = crate::LeftPanel::Tool("redact");
                 self.reveal_tools();
-                // A text selection made first is marked right away.
+                // A text selection made first is marked right away, on every page it covers, in
+                // one undo step.
                 if let Some(i) = active
                     && let Some(doc) = self.session.get(self.views[i].id)
                 {
-                    let info = &doc.info;
-                    if let Some((page, quads)) = self.views[i].selection_quads(info) {
-                        self.views[i].clear_selection();
-                        let author = self.comment_prefs.author.clone();
-                        self.apply_edit(self.redact_prefs.mark(page, quads, &author));
+                    let author = self.comment_prefs.author.clone();
+                    // Pages still to be read are marked when they are, by the Redact tool now
+                    // picked; a page that could not be read refuses the whole selection.
+                    match self.views[i].tool_marks(crate::QuickTool::Redact, true, None, true, &doc.info) {
+                        crate::canvas::ToolMarks::Marks(marks, head) => {
+                            let edits: Vec<Edit> = marks.into_iter().map(|(page, quads)| self.redact_prefs.mark(page, quads, &author)).collect();
+                            if let Some(edit) = self.views[i].selection_marks_edit(edits, head) {
+                                self.views[i].clear_selection();
+                                self.apply_edit(edit);
+                            }
+                        }
+                        crate::canvas::ToolMarks::Unreadable => {
+                            self.notify_tr("Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.");
+                        }
+                        crate::canvas::ToolMarks::None => {}
                     }
                 }
             }

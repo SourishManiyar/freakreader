@@ -4,14 +4,21 @@
 //! confirmation, as Acrobat asks) or clear them.
 
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke};
-use pdfcraft_engine::{Edit, NewAnnotation, REDACT_PATTERNS, REDACTION_CODE_SETS, RedactPattern, RedactionCodeSet, Rgb, Shape, Style, rect_quad};
-use pdfcraft_render::DocInfo;
+use pidf_engine::{Edit, NewAnnotation, REDACT_PATTERNS, REDACTION_CODE_SETS, RedactPattern, RedactionCodeSet, Rgb, Shape, Style, rect_quad};
+use pidf_render::DocInfo;
 
 use crate::canvas::{DocView, PageToolContext, PageXform};
 use crate::page_cursor::Layer;
 use crate::theme::Tokens;
-use crate::{PdfCraftApp, widgets};
+use crate::{PiDFApp, widgets};
 
+/// Width of each redaction code check box in the Redaction Tool Properties grid.
+const CODE_WIDTH: f32 = 80.0;
+/// Redaction Tool Properties' columns. The left holds a row of four codes beside the grid's labels
+/// at the interface's body size, so the dialog keeps the width it opens at.
+const PROPS_LEFT: f32 = 540.0;
+const PROPS_GAP: f32 = 60.0;
+const PROPS_RIGHT: f32 = 340.0;
 const MARK_RED: Color32 = Color32::from_rgb(0xE3, 0x22, 0x22);
 
 /// Redaction Tool Properties: what new marks look like once applied.
@@ -26,7 +33,7 @@ pub struct RedactPrefs {
     pub code_set: RedactionCodeSet,
     pub codes: Vec<&'static str>,
     /// Overlay text font, size (0 = auto), colour, alignment and repetition.
-    pub look: pdfcraft_engine::OverlayLook,
+    pub look: pidf_engine::OverlayLook,
     /// How an unapplied mark looks on the page: its outline colour (`/C`), the fill shown while
     /// the pointer is over it (a preference, not written to the file) and its opacity (`/CA`).
     pub outline: Rgb,
@@ -141,7 +148,7 @@ impl RedactPrefs {
             d.codes = d.code_set.codes.iter().copied().filter(|c| codes.iter().any(|x| x.as_str() == Some(c))).collect();
         }
         if let Some(f) = v["font"].as_str() {
-            d.look.font = pdfcraft_engine::OverlayFont::from_resource(f);
+            d.look.font = pidf_engine::OverlayFont::from_resource(f);
         }
         if let Some(n) = v["size"].as_f64().filter(|n| (0.0..=400.0).contains(n)) {
             d.look.size = n;
@@ -235,7 +242,7 @@ fn to_user(xf: &PageXform, info: &DocInfo, page: usize, p: Pos2) -> [f64; 2] {
 /// Redact tool input on a page. Presses on text are left to text selection (the selection is
 /// marked when it ends, see [`after_text`]); presses nobody holds (`free`) elsewhere draw a box.
 /// Returns `true` when the gesture is a box.
-pub(crate) fn page_input(cx: PageToolContext<'_>, over_text: impl Fn(Pos2) -> bool, free: bool, view: &mut DocView) -> bool {
+pub(crate) fn page_input(cx: PageToolContext<'_>, tool: crate::QuickTool, over_text: impl Fn(Pos2) -> bool, free: bool, view: &mut DocView) -> bool {
     let PageToolContext { resp, xf, ptr, page, info, .. } = cx;
     let pointer = ptr.pos;
     if let Some((dp, start)) = view.redact_drag
@@ -247,7 +254,7 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, over_text: impl Fn(Pos2) -> bo
             let r = Rect::from_two_pos(start, end).intersect(xf.rect);
             if r.width() >= 3.0 && r.height() >= 3.0 {
                 let (a, b) = (to_user(xf, info, page, r.min), to_user(xf, info, page, r.max));
-                view.pending_redaction = Some((page, vec![rect_quad([a[0], a[1], b[0], b[1]])]));
+                view.pending_redaction = Some((tool, vec![(page, vec![rect_quad([a[0], a[1], b[0], b[1]])])], page));
             }
         }
         return true;
@@ -268,13 +275,20 @@ pub(crate) fn page_input(cx: PageToolContext<'_>, over_text: impl Fn(Pos2) -> bo
 }
 
 /// A finished text selection with the Redact tool becomes a mark.
+/// Across pages: a mark on each page it covers, once all are read; refused when one of them could
+/// not be read, rather than leave it unmarked.
 pub(crate) fn after_text(resp: &egui::Response, page: usize, info: &DocInfo, view: &mut DocView) {
-    if !(resp.drag_stopped_by(egui::PointerButton::Primary) || resp.double_clicked()) || view.redact_drag.is_some() {
+    if view.redact_drag.is_some() {
         return;
     }
-    if let Some((p, quads)) = view.selection_quads(info).filter(|(p, _)| *p == page) {
-        view.clear_selection();
-        view.pending_redaction = Some((p, quads));
+    let finished = resp.drag_stopped_by(egui::PointerButton::Primary) || resp.double_clicked();
+    match view.tool_marks(crate::QuickTool::Redact, finished, Some(page), true, info) {
+        crate::canvas::ToolMarks::Marks(marks, head) => {
+            view.clear_selection();
+            view.pending_redaction = Some((crate::QuickTool::Redact, marks, head));
+        }
+        crate::canvas::ToolMarks::Unreadable => view.redaction_refused = true,
+        crate::canvas::ToolMarks::None => {}
     }
 }
 
@@ -289,7 +303,7 @@ pub(crate) fn paint(painter: &egui::Painter, page: usize, view: &DocView, pointe
     }
 }
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// Mark every match of the search draft on every page; returns how many were marked.
     pub fn redact_search(&mut self) -> usize {
         let Some((_, id)) = self.active_ids() else { return 0 };
@@ -297,21 +311,21 @@ impl PdfCraftApp {
         let d = self.redact_search.clone();
         let needles = match d.mode {
             SearchMode::Phrase if !d.text.trim().is_empty() => vec![d.text.clone()],
-            SearchMode::Words => pdfcraft_engine::redact_word_list(&d.words),
+            SearchMode::Words => pidf_engine::redact_word_list(&d.words),
             SearchMode::Phrase | SearchMode::Patterns => Vec::new(),
         };
         if d.mode != SearchMode::Patterns && needles.is_empty() {
             return 0;
         }
-        let config = pdfcraft_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
-        let mut r = pdfcraft_render::PageRenderer::new(doc.bytes.clone(), config);
+        let config = pidf_render::RenderConfig { password: doc.password.as_deref().map(std::sync::Arc::from), ..Default::default() };
+        let mut r = pidf_render::PageRenderer::new(doc.bytes.clone(), config);
         let mut edits = Vec::new();
         let author = self.comment_prefs.author.clone();
         for (page, page_info) in doc.info.pages.iter().enumerate() {
-            let out = r.render(pdfcraft_render::RenderRequest { page, kind: pdfcraft_render::RequestKind::Text, scale: 1.0, ..Default::default() });
+            let out = r.render(pidf_render::RenderRequest { page, kind: pidf_render::RequestKind::Text, scale: 1.0, ..Default::default() });
             let Some(text) = out.text else { continue };
             let hits = match d.mode {
-                SearchMode::Patterns => text.find_with(|c| pdfcraft_engine::find_pattern(d.pattern, c)),
+                SearchMode::Patterns => text.find_with(|c| pidf_engine::find_pattern(d.pattern, c)),
                 _ => needles.iter().flat_map(|w| text.find_opts(w, d.case_sensitive, d.whole_words)).collect(),
             };
             for h in hits {
@@ -401,7 +415,7 @@ pub(crate) fn search_body(ui: &mut egui::Ui, d: &mut SearchDraft, t: &Tokens) ->
         });
         ui.horizontal(|ui| {
             import = ui.button(tl!("Import list…")).clicked();
-            let n = pdfcraft_engine::redact_word_list(&d.words).len();
+            let n = pidf_engine::redact_word_list(&d.words).len();
             ui.label(egui::RichText::new(crate::i18n::fmt(tl!("{n} word(s) or phrase(s)"), &[("n", &n.to_string())])).small().color(t.text_faint));
         });
     });
@@ -437,7 +451,7 @@ pub(crate) fn search_body(ui: &mut egui::Ui, d: &mut SearchDraft, t: &Tokens) ->
 
 /// Redaction Tool Properties. Returns (apply, cancel).
 pub(crate) fn props_body(ui: &mut egui::Ui, d: &mut RedactPrefs, _t: &Tokens) -> (bool, bool) {
-    ui.set_width(780.0);
+    ui.set_width(PROPS_LEFT + PROPS_GAP + PROPS_RIGHT);
     ui.label(egui::RichText::new(tl!("Redaction Tool Properties")).font(crate::theme::semibold(18.0)));
     ui.add_space(8.0);
     // Two columns, so three colour grids fit a short window: the redacted result and its
@@ -445,7 +459,7 @@ pub(crate) fn props_body(ui: &mut egui::Ui, d: &mut RedactPrefs, _t: &Tokens) ->
     // the right.
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(380.0);
+            ui.set_width(PROPS_LEFT);
             egui::Grid::new("redact-props").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
                 ui.label(tl!("Redacted area fill colour:"));
                 ui.horizontal(|ui| {
@@ -491,7 +505,8 @@ pub(crate) fn props_body(ui: &mut egui::Ui, d: &mut RedactPrefs, _t: &Tokens) ->
                         ui.horizontal(|ui| {
                             for &code in row {
                                 let mut picked = d.codes.contains(&code);
-                                if ui.add_sized([62.0, 18.0], widgets::checkbox(&mut picked, code)).changed() {
+                                // One width for every code, so the columns line up; wide enough for "(b)(7)(C)".
+                                if ui.add_sized([CODE_WIDTH, 18.0], widgets::checkbox(&mut picked, code)).changed() {
                                     d.codes.retain(|c| *c != code);
                                     if picked {
                                         d.codes.push(code);
@@ -506,7 +521,7 @@ pub(crate) fn props_body(ui: &mut egui::Ui, d: &mut RedactPrefs, _t: &Tokens) ->
                 ui.label(tl!("Font:"));
                 ui.add_enabled_ui(on, |ui| {
                     craft_ui::ComboBox::from_id_salt("overlay-font").selected_text(look.font.name()).show_ui(ui, |ui| {
-                        for f in pdfcraft_engine::OverlayFont::ALL {
+                        for f in pidf_engine::OverlayFont::ALL {
                             ui.selectable_value(&mut look.font, f, f.name());
                         }
                     });
@@ -549,7 +564,7 @@ pub(crate) fn props_body(ui: &mut egui::Ui, d: &mut RedactPrefs, _t: &Tokens) ->
         // No separator here: in a horizontal layout it would stretch to the window's bottom.
         ui.add_space(28.0);
         ui.vertical(|ui| {
-            ui.set_width(340.0);
+            ui.set_width(PROPS_RIGHT);
             ui.label(egui::RichText::new(tl!("Redaction mark appearance")).strong());
             ui.add_space(6.0);
             egui::Grid::new("redact-mark").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
@@ -620,10 +635,10 @@ fn buttons(ui: &mut egui::Ui, ok: &str, primary: bool) -> (bool, bool) {
 /// something was.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HiddenDraft {
-    pub found: Vec<(pdfcraft_engine::Hidden, usize, bool)>,
+    pub found: Vec<(pidf_engine::Hidden, usize, bool)>,
 }
 
-impl PdfCraftApp {
+impl PiDFApp {
     pub fn open_remove_hidden(&mut self) {
         let Some((_, id)) = self.active_ids() else { return };
         let Some(doc) = self.session.get(id) else { return };

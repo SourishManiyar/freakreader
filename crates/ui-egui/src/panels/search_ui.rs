@@ -2,7 +2,7 @@
 //! context, page by page; click a result to go to it. It shares the find bar's search.
 
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, TextFormat};
+use egui::{Color32, TextFormat};
 
 use crate::canvas::DocView;
 use crate::theme::{self, Tokens};
@@ -22,10 +22,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: us
         .add(crate::widgets::line(&mut find.query).id(egui::Id::unique("search-panel-input")).hint_text(tl!("Search")).desired_width(f32::INFINITY))
         .accessible_name(tl!("Search"))
         .labelled_by(l.id);
-    if find.focus {
-        r.request_focus();
-        find.focus = false;
-    }
+    widgets::focus_selecting_all(ui, &r, &find.query, &mut find.focus);
     ui.horizontal(|ui| {
         // Outlined boxes (the panel and the check-box fill are alike), as in dialogs.
         let w = &mut ui.visuals_mut().widgets;
@@ -74,7 +71,7 @@ pub(crate) fn panel(ui: &mut egui::Ui, t: &Tokens, view: &mut DocView, pages: us
         let after = text.text_of(range.end.min(n)..(range.end + CONTEXT).min(n));
         let flat = |s: String| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut job = LayoutJob::default();
-        let font = FontId::new(12.5, egui::FontFamily::Proportional);
+        let font = crate::theme::regular(12.5);
         let plain = TextFormat { font_id: font.clone(), color: t.text_muted, ..Default::default() };
         job.append(&format!("…{} ", flat(before)), 0.0, plain.clone());
         job.append(

@@ -4,21 +4,22 @@
 //! Page images come from the engine's render pool as whole-page rasters at the current zoom;
 //! stale rasters are shown stretched until the sharp one arrives (tiling comes in M3.3).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2, pos2, vec2};
-use pdfcraft_engine::text_links::TextLink;
-use pdfcraft_engine::{DocId, Edit};
-use pdfcraft_render::{DestView, DocInfo, LayerOp, LinkTarget, PRINT_TAG, PageText, RenderPool, RenderRequest, RequestKind, Tile, device_pixels};
+use pidf_engine::text_links::TextLink;
+use pidf_engine::{DocId, Edit};
+use pidf_render::{DestView, DocInfo, LayerOp, LinkTarget, PRINT_TAG, PageText, RenderPool, RenderRequest, RequestKind, Tile, device_pixels};
 
 use crate::page_cursor::Layer;
 use crate::page_pointer::PagePointer;
 use crate::theme::{self, Tokens};
-use crate::{PdfCraftApp, QuickTool, RightPanel, comments, icons, widgets};
+use crate::{PiDFApp, QuickTool, RightPanel, comments, icons, widgets};
 
 mod area;
+pub(super) mod area_ocr_ui;
 pub(crate) mod autoscroll;
 pub(crate) mod bars;
 mod cache;
@@ -26,6 +27,7 @@ pub(super) mod crop;
 mod find;
 pub(super) mod fling;
 pub(super) mod image_pick;
+pub mod link_peek;
 mod navigation;
 mod organize;
 pub(super) mod page_cursor;
@@ -34,6 +36,7 @@ pub(super) mod page_keys;
 pub(super) mod page_pointer;
 pub(super) mod page_router;
 mod presenter;
+pub mod ref_graph;
 pub mod scroll_speed;
 mod selection;
 pub(super) mod signature_drag;
@@ -49,7 +52,7 @@ pub(crate) use area::signature_badges;
 use area::{drawing_edge_pointer, glide_interrupted, page_scroll, presentation_click, run_button, set_layers, zoom_anchor};
 #[cfg(test)]
 use bars::in_size_hint_zone;
-use bars::{Notice, notices, page_size_hint, quick_bar};
+use bars::{Notice, notices, page_size_hint};
 pub use cache::RasterMemory;
 pub(crate) use cache::{BASE_SIDE, TILE_THRESHOLD, texture_image, thumbnail_rows};
 #[cfg(test)]
@@ -69,7 +72,8 @@ use organize::organize_grid;
 use organize::sharp_enough;
 pub(crate) use page_input::PageToolContext;
 use page_input::{PageInput, cancel_on_escape, page_overlays, page_tool_input, text_layer};
-use selection::{Selection, Span, click_unit, selection_actions};
+use selection::{Selection, Span, click_unit, selection_actions, start_selection_drag};
+pub(crate) use selection::{TextSpan, ToolMarks};
 pub use xform::PageXform;
 use xform::snap_to_pixels;
 use zoom::anchored_scroll;
@@ -105,12 +109,12 @@ impl PainterExt for egui::Painter {
 
 /// User-space editing frame: explicit PDF/editor crops apply, but the page edge does not
 /// truncate a selected image's handles. Body hit testing still respects page visibility.
-pub fn image_selectable_bounds(im: &pdfcraft_engine::PageImage) -> [f64; 4] {
+pub fn image_selectable_bounds(im: &pidf_engine::PageImage) -> [f64; 4] {
     im.frame_rect().unwrap_or(im.rect)
 }
 
 /// Screen-space editing frame, including selected handles outside the page.
-pub fn image_screen_rect(im: &pdfcraft_engine::PageImage, xf: &PageXform, info: &DocInfo, page: usize) -> Rect {
+pub fn image_screen_rect(im: &pidf_engine::PageImage, xf: &PageXform, info: &DocInfo, page: usize) -> Rect {
     xf.user_rect_f64(info, page, image_selectable_bounds(im))
 }
 
@@ -191,7 +195,7 @@ impl ImageObb {
         Self { s00, s10, s11, s01, s_bc, s_rc, s_tc, s_lc, s_rot, screen_center, u_axis, v_axis, is_rotated }
     }
 
-    pub fn from_image(im: &pdfcraft_engine::PageImage, xf: &PageXform, info: &DocInfo, page: usize) -> Self {
+    pub fn from_image(im: &pidf_engine::PageImage, xf: &PageXform, info: &DocInfo, page: usize) -> Self {
         let [a, b, c, d, ..] = im.matrix;
         let is_rot = b.abs() > 1e-4 || c.abs() > 1e-4 || a < 0.0 || d < 0.0;
         let bounds = image_selectable_bounds(im);
@@ -281,7 +285,7 @@ impl PageLayout {
         }
     }
 
-    /// Registry command that switches to this base layout (`PdfCraftApp::execute`).
+    /// Registry command that switches to this base layout (`PiDFApp::execute`).
     pub fn command(self) -> &'static str {
         match self {
             Self::Single => "view.layout.single",
@@ -343,12 +347,23 @@ pub struct ViewDefaults {
     /// Highlight existing fields: a preference in Acrobat, so it carries over to the next
     /// document and the next session. On for new settings; a stored choice wins.
     pub highlight_fields: bool,
+    /// Full screen fills the screen with one page (or spread) at a time, edge to edge; off, it
+    /// keeps the page display it is entered from (continuous scrolling, say: #4273).
+    pub full_screen_fill: bool,
 }
 
 impl Default for ViewDefaults {
     fn default() -> Self {
         // Single page, scrolling continuously at fit width: the earlier "continuous" default.
-        Self { layout: PageLayout::Single, continuous: true, show_page_gaps: true, fit: Fit::Width, zoom: 1.0, highlight_fields: true }
+        Self {
+            layout: PageLayout::Single,
+            continuous: true,
+            show_page_gaps: true,
+            fit: Fit::Width,
+            zoom: 1.0,
+            highlight_fields: true,
+            full_screen_fill: true,
+        }
     }
 }
 
@@ -400,7 +415,7 @@ pub struct Snapshot {
 
 /// Whether what the pages show of the signatures differs between `before` and `after`: a verdict,
 /// or whether a signature's appearance draws it.
-pub(crate) fn signature_states_changed(before: &[pdfcraft_engine::SignatureInfo], after: &[pdfcraft_engine::SignatureInfo]) -> bool {
+pub(crate) fn signature_states_changed(before: &[pidf_engine::SignatureInfo], after: &[pidf_engine::SignatureInfo]) -> bool {
     before.len() != after.len()
         || before.iter().zip(after).any(|(b, a)| b.field != a.field || b.status != a.status || b.verdict_shown != a.verdict_shown)
 }
@@ -459,7 +474,7 @@ fn verdict_mark_rect(widget: Rect, page: Rect, anchor: Pos2) -> Option<Rect> {
 /// A snapshot reads like its source document, plus the snapshot suffix that tells
 /// the tabs apart. Without a title the file name (which already carries the suffix)
 /// is enough.
-pub(crate) fn tab_label(app: &PdfCraftApp, index: usize) -> Option<String> {
+pub(crate) fn tab_label(app: &PiDFApp, index: usize) -> Option<String> {
     let view = app.views.get(index)?;
     let doc = app.session.get(view.id)?;
     let Some(snap) = view.snapshot.as_ref() else { return Some(doc.display_name()) };
@@ -478,6 +493,9 @@ pub(crate) fn snapshot_tab_name(title: &str, file_name: &str, snapshot: &Snapsho
         format!("{title} (revision {})", snapshot.revision)
     }
 }
+
+/// Markup quadrilaterals in user space, one entry per page: (page, quads).
+pub type PageMarks = Vec<(usize, Vec<[f64; 8]>)>;
 
 pub struct DocView {
     /// Where the tab shows (split view's panes) and the key that tells two
@@ -549,6 +567,10 @@ pub struct DocView {
     /// Full screen (Acrobat's Full Screen Mode): the display saved on entering it, while the view
     /// shows one page or spread at a time, fitted to the screen. `None` outside full screen.
     presentation: Option<SavedDisplay>,
+    /// Full screen fills the screen with one page (or spread) at a time, edge to edge (the
+    /// default); off, it keeps the page display it was entered from. Set from the app's
+    /// preference before full screen is entered.
+    pub full_screen_fill: bool,
     /// Full screen's transitions, display times and pointer (see [`presenter`]).
     pub(crate) presenter: presenter::Presenter,
     pages: HashMap<usize, PageTex>,
@@ -558,6 +580,11 @@ pub struct DocView {
     cut_pages: std::collections::BTreeSet<usize>,
     /// Cut pages whose notice the reader dismissed: a page cut later shows it again.
     cut_notice_dismissed: std::collections::BTreeSet<usize>,
+    /// Pages with a render warning other than content truncation (#4340), by kind: the picture
+    /// may be missing a colour or an image, or a Type 3 font's spacing may be approximate.
+    warned_pages: BTreeMap<usize, Vec<pidf_render::RenderWarning>>,
+    /// Warned pages whose notice the reader dismissed: a page warning later shows it again.
+    warn_notice_dismissed: std::collections::BTreeSet<usize>,
     /// When each still-missing page was first shown, to flag unusually slow renders.
     waiting_since: HashMap<usize, f64>,
     thumbs: HashMap<usize, PageTex>,
@@ -601,6 +628,9 @@ pub struct DocView {
     /// The drag in progress started a text selection: the wheel scrolls the page during it
     /// (#721), which egui's scroll area refuses while anything is dragged.
     selection_drag: bool,
+    /// The frame a text-selection drag is released: `selection_drag` is already off, but the
+    /// pages still extend the selection to where it was let go.
+    selection_drag_ended: bool,
     /// Clicks in the current run on the text layer: two select a word, three the line, four the page.
     clicks: u32,
     last_press_time: f64,
@@ -640,7 +670,7 @@ pub struct DocView {
     pub(crate) auto_ocr_skipped: std::collections::HashMap<usize, u64>,
     /// Scans Edit found while no engine could read them, with the document's edit generation
     /// then: they wait for one (the web build downloads the models when first needed), and are
-    /// read once the models are in (see `PdfCraftApp::ocr_models_loaded`) or the document changes.
+    /// read once the models are in (see `PiDFApp::ocr_models_loaded`) or the document changes.
     pub(crate) auto_ocr_awaiting_models: std::collections::HashMap<usize, u64>,
     /// Turns wheel input into page turns in single-page view.
     wheel: crate::wheel_pager::WheelPager,
@@ -663,7 +693,7 @@ pub struct DocView {
     pub pending_edit: Option<Edit>,
     /// Edit text: the lines per page (with the document generation they were read at), and the
     /// line being edited.
-    pub(crate) edit_lines: HashMap<usize, (u64, Vec<pdfcraft_engine::TextBlock>)>,
+    pub(crate) edit_lines: HashMap<usize, (u64, Vec<pidf_engine::TextBlock>)>,
     /// Edit text: a click on grouped artwork with text queued [`Edit::PrepareText`] for its page:
     /// the page and the point clicked (user space), whose paragraph opens once the page is
     /// prepared, so one click on grouped text starts editing it.
@@ -675,11 +705,11 @@ pub struct DocView {
     /// The box a click switched to while another paragraph was being edited: it opens once the
     /// queued edit has applied, so its index and geometry come from the document it now is (#2022).
     /// It is held as the paragraph's text and box, not an index: the edit can regroup the page.
-    pub(crate) pending_text_open: Option<(usize, pdfcraft_engine::BlockKey)>,
+    pub(crate) pending_text_open: Option<(usize, pidf_engine::BlockKey)>,
     pub(crate) text_background: crate::edit_text_ui::TextBackground,
     pub(crate) move_background: crate::content_ui::MoveBackground,
     /// Edit text & images: the images per page (by document generation), and the selected one.
-    pub(crate) edit_images: HashMap<usize, (u64, Vec<pdfcraft_engine::PageImage>)>,
+    pub(crate) edit_images: HashMap<usize, (u64, Vec<pidf_engine::PageImage>)>,
     pub(crate) objects: crate::object_ui::ObjectSelection,
     pub image_selection: Option<crate::edit_text_ui::ImageSelection>,
     /// Select tool: the picture clicked, to copy in its original format.
@@ -703,11 +733,22 @@ pub struct DocView {
     pub content: crate::content_ui::ContentView,
     /// Edit a PDF ▸ Link tool state.
     pub links: crate::link_ui::LinkView,
-    /// Redact tool: the box being drawn, and a mark to add (page, quads) for the app to style.
+    /// The reference preview open by a link: where it goes, shown by the link ([`link_peek`]).
+    pub link_peek: Option<link_peek::LinkPeek>,
+    /// The link the pointer rests on, before its preview opens, and the one whose preview was just
+    /// closed while the pointer is still on it ([`link_peek::hover`]).
+    pub(crate) link_hover: link_peek::LinkHover,
+    /// The document's reference graph, for previews of mentions with no link ([`ref_graph`]).
+    pub refs: ref_graph::RefGraphCache,
+    /// Redact tool: the box being drawn, and the marks to add (page, quads) for the app to style,
+    /// one per page (a text selection can cover several), added in one undo step.
     pub redact_drag: crate::redact_ui::AreaDrag,
-    pub pending_redaction: Option<(usize, Vec<[f64; 8]>)>,
+    /// With the tool that made them, read when they are styled: a key handled later in the same
+    /// frame (Escape back to Select) must not turn an area highlight into a redaction.
+    /// The last field is the page the marks are followed up on (where a selection ended).
+    pub pending_redaction: Option<(QuickTool, PageMarks, usize)>,
     /// How many Apply redactions steps are in effect in this view. While it is above 0, Save
-    /// proposes the name with `_Redacted` ([`pdfcraft_engine::redacted_file_name`]), and while it is
+    /// proposes the name with `_Redacted` ([`pidf_engine::redacted_file_name`]), and while it is
     /// above `redactions_downloaded`, Save asks where.
     /// Undo of an Apply redactions step takes one off and Redo adds it back. Reload and a desktop
     /// save set it to 0, and Revert sets it to `redactions_downloaded`; after a desktop save the document has the name it was saved
@@ -724,6 +765,17 @@ pub struct DocView {
     /// `redactions_applied` is below it, a delivered step is undone and Save asks where. A desktop
     /// save leaves it at 0.
     pub redactions_downloaded: usize,
+    /// A text selection Redact did not mark: it covers a page whose text could not be read
+    /// ([`ToolMarks::Unreadable`]). The app says so.
+    pub(crate) redaction_refused: bool,
+    /// The next edit applied is markup on a text selection across pages, one comment per page in
+    /// one batch ([`DocView::selection_marks_edit`]): `apply_edit` follows it up as one markup and
+    /// takes this back, whatever becomes of the edit. It holds the page the selection ends on,
+    /// whose markup is followed up.
+    pub(crate) marks_across_pages: Option<usize>,
+    /// A marking tool finished this text selection while a page it covers was still to be read
+    /// (or none was drawn): it is marked once they are ([`DocView::tool_marks`]).
+    marks_waiting: Option<(QuickTool, Selection)>,
     /// A crop rectangle being dragged (Crop tool).
     pub crop_drag: crate::crop::CropDrag,
     /// Enhance ▸ Camera image: the quadrilateral being placed.
@@ -745,6 +797,9 @@ pub struct DocView {
     /// Snapshot: the area just copied (page, view-space rect), kept with a small menu under it
     /// (Print area…, Save as image…), and what was chosen there.
     pub area_pick: Option<(usize, [f32; 4])>,
+    /// Recognize text in area: the area being read (page, view-space rect), outlined until its
+    /// answer comes.
+    pub(crate) area_ocr_pending: Option<(usize, [f32; 4])>,
     pub area_choice: Option<crate::zoom_snap::AreaChoice>,
     /// Fill & Sign text being typed.
     pub fill_text: Option<crate::fill_sign::TypeBox>,
@@ -939,7 +994,7 @@ pub(crate) fn default_page_context_menu(ui: &mut egui::Ui, page: usize, at: [f64
     pick(
         ui.add_enabled(
             perms.can_paste,
-            egui::Button::new(tl!("Paste")).shortcut_text(crate::commands::shortcut_label(ui.ctx(), pdfcraft_engine::commands::Shortcut::cmd("V"))),
+            egui::Button::new(tl!("Paste")).shortcut_text(crate::commands::shortcut_label(ui.ctx(), pidf_engine::commands::Shortcut::cmd("V"))),
         ),
         ui,
         A::Paste(page, at),
@@ -1000,6 +1055,7 @@ impl DocView {
         self.org_drag = None;
         self.panel_drag = None;
         self.selection_drag = false;
+        self.selection_drag_ended = false;
         self.router.cancel();
         self.auto_scroll.cancel();
         self.prepare.cancel_pointer_gesture();
@@ -1055,11 +1111,14 @@ impl DocView {
             compare_marks: Vec::new(),
             interface: Default::default(),
             presentation: None,
+            full_screen_fill: defaults.full_screen_fill,
             presenter: Default::default(),
             pages: HashMap::new(),
             errors: HashMap::new(),
             cut_pages: Default::default(),
             cut_notice_dismissed: Default::default(),
+            warned_pages: Default::default(),
+            warn_notice_dismissed: Default::default(),
             waiting_since: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_demand: HashMap::new(),
@@ -1081,6 +1140,7 @@ impl DocView {
             all_text: false,
             actions_dismissed: None,
             selection_drag: false,
+            selection_drag_ended: false,
             clicks: 0,
             last_press_time: 0.0,
             last_press_pos: None,
@@ -1154,12 +1214,18 @@ impl DocView {
             calc_order: Default::default(),
             content: Default::default(),
             links: Default::default(),
+            link_peek: None,
+            link_hover: Default::default(),
+            refs: Default::default(),
             redact_drag: None,
             pending_redaction: None,
             redactions_applied: 0,
             redactions_undone_after_save: 0,
             saved_redactions_cut_off: false,
             redactions_downloaded: 0,
+            redaction_refused: false,
+            marks_across_pages: None,
+            marks_waiting: None,
             crop_drag: None,
             camera: None,
             camera_done: None,
@@ -1170,6 +1236,7 @@ impl DocView {
             marquee: None,
             marquee_done: None,
             area_pick: None,
+            area_ocr_pending: None,
             area_choice: None,
             fill_text: None,
             fill_signature_page: None,
@@ -1202,6 +1269,8 @@ impl DocView {
         // A Snapshot area names a page by its index and a rectangle on it: after pages were
         // deleted or moved it would outline, print and save a different page.
         self.area_pick = None;
+        // The area being read is of the document as it was: its outline would mark another page.
+        self.area_ocr_pending = None;
         self.area_choice = None;
         self.goto = None;
         self.goto_point = None;
@@ -1245,6 +1314,7 @@ impl DocView {
         fresh.interface = self.interface;
         // Still presenting, with the display to go back to on leaving.
         fresh.presentation = self.presentation.take();
+        fresh.full_screen_fill = self.full_screen_fill;
         // A new document: none of the old one's transition, page or timer carries over.
         fresh.presenter = Default::default();
         fresh.back = std::mem::take(&mut self.back);
@@ -1287,6 +1357,7 @@ impl DocView {
         v.highlight_fields = self.highlight_fields;
         v.notice_dismissed = self.notice_dismissed;
         v.scripts_off_noted = self.scripts_off_noted;
+        v.full_screen_fill = self.full_screen_fill;
         v.goto = Some((self.current, 0.0));
         v
     }
@@ -1323,7 +1394,13 @@ type PageRenders = (Vec<(usize, f32, u64, Option<Tile>)>, Vec<usize>);
 /// What the page-scroll closure reads: this frame's zoom, scrolling, tool and document state.
 #[derive(Clone, Copy)]
 struct PageEnv<'a> {
-    added: &'a Vec<pdfcraft_engine::Added>,
+    added: &'a Vec<pidf_engine::Added>,
+    /// Preferences ▸ Reference preview size, in percent ([`link_peek::PREVIEW_SIZES`]).
+    link_preview_size: u16,
+    /// Preferences ▸ Show a reference preview when the pointer rests on a link.
+    link_preview_hover: bool,
+    /// Preferences ▸ Preview references the text names without a link.
+    inferred_previews: bool,
     allowed: bool,
     author: &'a String,
     auto_delta: Vec2,
@@ -1346,11 +1423,11 @@ struct PageEnv<'a> {
     custom_line: &'a Option<String>,
     custom_stamp: &'a Option<crate::stamps_ui::CustomStamp>,
     date_text: &'a Result<String, String>,
-    doc: &'a pdfcraft_engine::Document,
-    doc_links: &'a Vec<pdfcraft_engine::LinkItem>,
+    doc: &'a pidf_engine::Document,
+    doc_links: &'a Vec<pidf_engine::LinkItem>,
     edge_delta: Vec2,
     editing_content: bool,
-    form: &'a Arc<Vec<pdfcraft_engine::FormField>>,
+    form: &'a Arc<Vec<pidf_engine::FormField>>,
     generation: u64,
     glide: Vec2,
     hand: bool,
@@ -1365,6 +1442,8 @@ struct PageEnv<'a> {
     middle_gesture: bool,
     modal: bool,
     navigation_enabled: bool,
+    /// A dialog, the palette, a popup or a menu is over the pages ([`PiDFApp::over_pages`]).
+    over_pages: bool,
     paper: Color32,
     show_page_edge_shadows: bool,
     ppp: f32,
@@ -1382,7 +1461,7 @@ struct PageEnv<'a> {
     t: &'a Tokens,
     table_preview: &'a Option<crate::field_table_ui::Preview>,
     tag: u64,
-    text_style: &'a pdfcraft_engine::AddedText,
+    text_style: &'a pidf_engine::AddedText,
     /// Preferences: addresses written as plain page text open like links (#4207).
     text_links: bool,
     tool: QuickTool,
@@ -1452,6 +1531,13 @@ struct PageFrame<'a> {
     field_hover: Option<crate::forms_ui::WidgetRef>,
     /// A page took this frame's right-click.
     right_clicked: bool,
+    /// The link to a place in this document under this frame's right-click, with the Select tool:
+    /// (page, `/Annots` index), or the mention the text makes there without a link, for its
+    /// preview ([`link_peek`]).
+    peek_link: Option<link_peek::PeekSource>,
+    /// The link to a place in this document under the pointer, with the Select tool and no button
+    /// down, for its preview on a rest ([`link_peek::hover`]).
+    hover_link: Option<link_peek::Pointed>,
 }
 
 impl PageFrame<'_> {
@@ -1549,8 +1635,9 @@ fn paint_page_surface(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFra
     let visible = frame.visible;
     let info = frame.env.info;
     let painter = ui.painter();
-    // Shadows would darken the preceding page when pages touch.
-    if view.show_page_gaps && frame.env.show_page_edge_shadows {
+    // Shadows would darken the preceding page when pages touch; full screen filling the screen
+    // shows the page alone on black (#576).
+    if view.show_page_gaps && frame.env.show_page_edge_shadows && !view.fills_screen() {
         painter.add(egui::epaint::Shadow { offset: [0, 3], blur: 14, spread: 0, color: t.page_shadow }.as_shape(r, CornerRadius::ZERO));
     }
     painter.rect_filled(r, CornerRadius::ZERO, paper);
@@ -1706,7 +1793,7 @@ fn paint_page_tiles(
 }
 
 /// Images parsed once per page and document edit generation, shared by painting and menus.
-fn cached_edit_images<'a>(view: &'a mut DocView, doc: &pdfcraft_engine::Document, page: usize) -> &'a [pdfcraft_engine::PageImage] {
+fn cached_edit_images<'a>(view: &'a mut DocView, doc: &pidf_engine::Document, page: usize) -> &'a [pidf_engine::PageImage] {
     let generation = doc.edit_generation();
     let entry = view.edit_images.entry(page).or_insert_with(|| (generation, doc.page_images(page)));
     if entry.0 != generation {
@@ -1868,6 +1955,7 @@ fn draw_pages(
     let (resp_rect, resp) = ui.allocate_exact_size(response_size, Sense::click_and_drag());
     view.page_widget = Some(resp.id);
     // A drag lasts only while egui reports it, so the mark can't outlive one.
+    view.selection_drag_ended = view.selection_drag && resp.drag_stopped_by(egui::PointerButton::Primary);
     if !resp.dragged_by(egui::PointerButton::Primary) {
         view.selection_drag = false;
     }
@@ -1934,6 +2022,8 @@ fn draw_pages(
         calc_hover: None,
         field_hover: None,
         right_clicked: false,
+        peek_link: None,
+        hover_link: None,
     };
     for &i in visible_pages {
         draw_page(ui, view, &mut frame, i);
@@ -1950,6 +2040,8 @@ fn draw_pages(
         field_hover,
         out: page_out,
         right_clicked,
+        peek_link,
+        hover_link,
         ..
     } = frame;
     crate::forms_ui::hover_moved(view, field_hover);
@@ -2002,7 +2094,9 @@ fn draw_pages(
         view.cursor.claim(Layer::Drag, egui::CursorIcon::None);
     }
     // The pages' one cursor, from the claim on the highest layer the tool reaches, and the tip.
-    let hover_text = pointer.filter(|_| unobstructed && !hide_pointer).zip(view.cursor.resolve(ui.ctx(), tool));
+    // A link's preview, open by the link, says where it goes: no tip over it.
+    let tip = view.cursor.resolve(ui.ctx(), tool).filter(|_| view.link_peek.is_none());
+    let hover_text = pointer.filter(|_| unobstructed && !hide_pointer).zip(tip);
     // ScrollArea ignores the wheel while any widget is dragged, so a text-selection drag
     // scrolls the page itself (#721). After the page loop, so it keeps scrolling once the
     // pointer leaves the selection's page for the gap or the next page; over the whole
@@ -2015,7 +2109,8 @@ fn draw_pages(
         }
     }
     // Held at the top or bottom edge, or dragged past it, a text selection scrolls the view
-    // so it can reach text off screen (#1670); the selection follows the pointer on its page.
+    // so it can reach text off screen (#1670); the selection follows the pointer, onto the
+    // pages it scrolls to.
     if view.selection_drag
         && navigation_enabled
         && unobstructed
@@ -2060,7 +2155,10 @@ fn draw_pages(
     let row_on_screen =
         shown_row(view, env.rects).iter().filter_map(|&i| env.rects.get(i)).map(|r| r.translate(origin.to_vec2())).reduce(Rect::union);
     let presenting = view.presentation.is_some();
-    page_context_menu(&resp, presenting, |ui| {
+    // A right-click opens a link's preview or closes the one open, and then the page's menu stays
+    // shut (full screen keeps its right-click for turning back a page).
+    let peeked = !presenting && resp.secondary_clicked() && link_peek::right_click(view, doc, peek_link);
+    page_context_menu(&resp, presenting || peeked, |ui| {
         // Crop mode has no menu: a right-click on the picture being cropped, its box or its grips is
         // the crop's (#5835).
         if matches!(menu_for, Some(Owner::Picture { part: PicturePart::Crop(_), .. })) {
@@ -2174,7 +2272,7 @@ fn draw_pages(
         let mut copy_image = None;
         if let Some((page, at)) = view.comments.context_at {
             // On a page still being read, these items appear when the answer comes.
-            let hit = view.pictures.get(ui.ctx(), doc, page).and_then(|pictures| pdfcraft_engine::picture_at(pictures, at)).map(|(index, _)| *index);
+            let hit = view.pictures.get(ui.ctx(), doc, page).and_then(|pictures| pidf_engine::picture_at(pictures, at)).map(|(index, _)| *index);
             if let Some(image) = hit {
                 if ui.button(tl!("Copy Image")).clicked() {
                     copy_image = Some(comments::CanvasAction::CopyImage(page, image));
@@ -2192,7 +2290,9 @@ fn draw_pages(
             canvas_action = copy_image;
         }
         let (page, at) = view.comments.context_at.unwrap_or((view.current, [0.0, 0.0]));
-        let can_copy_items = can_copy && (view.image_selection.is_some() || view.selected_text().is_some() || has_copy_image);
+        // A text selection whose pages are still being read copies once they are.
+        let has_text = view.selected_text().is_some() || view.selection_waits_for_text().is_some();
+        let can_copy_items = can_copy && (view.image_selection.is_some() || has_text || has_copy_image);
         let can_paste = can_paste_image && can_modify;
         let perms = PageMenuPerms {
             can_modify,
@@ -2207,6 +2307,19 @@ fn draw_pages(
         };
         default_page_context_menu(ui, page, at, perms, &mut page_action);
     });
+    // The pointer's previews: never while something is over the pages, a text field holds the
+    // keys, the pages scroll or full screen shows them.
+    let still = delta == Vec2::ZERO && !ui.ctx().memory(|m| m.focused().is_some());
+    let previews =
+        (env.link_preview_hover || env.inferred_previews) && tool == QuickTool::Select && unobstructed && !env.over_pages && !presenting && still;
+    // Each kind of preview has its own preference.
+    let hover_link = hover_link.filter(|p| match p.source {
+        link_peek::PeekSource::Link { .. } => env.link_preview_hover,
+        link_peek::PeekSource::Mention { .. } => env.inferred_previews,
+    });
+    let now = ui.input(|i| i.time);
+    link_peek::hover(ui.ctx(), view, doc, hover_link, previews, ptr.any_down, now);
+    link_peek::show(ui, view, doc, info, modal, env.link_preview_size);
     // Copy comments / Paste comments from the page's menu or a Comments panel card.
     let copy_comments = std::mem::take(&mut view.comments.copy_request);
     let paste_comments_at = view.comments.paste_request.take();
@@ -2260,7 +2373,7 @@ fn anchor_zoom_change(view: &mut DocView, avail: Vec2, old_zoom: f32) {
         } else if let Some((page, fy, rel_y)) = anchor {
             view.zoom_anchor = Some((page, 0.5, fy, vec2(avail_width / 2.0, rel_y)));
         } else {
-            view.zoom_anchor = Some((view.current, 0.5, 0.0, vec2(avail_width / 2.0, MARGIN)));
+            view.zoom_anchor = Some((view.current, 0.5, 0.0, vec2(avail_width / 2.0, view.margin())));
         }
     }
 }
@@ -2432,7 +2545,7 @@ fn row_bounds(view: &DocView, i: usize) -> (usize, usize) {
 /// The whole-page raster a prefetch asks for: the page at this scale, or the backdrop of a page
 /// that is tiled at this scale. A cached raster sharper than the backdrop stays demanded as it
 /// is, as `paint_page_surface` demands it under tiles.
-fn prefetch_demand(view: &DocView, p: &pdfcraft_render::PageInfo, i: usize, scale: f32, tag: u64, max_side: f32) -> (usize, f32, u64, Option<Tile>) {
+fn prefetch_demand(view: &DocView, p: &pidf_render::PageInfo, i: usize, scale: f32, tag: u64, max_side: f32) -> (usize, f32, u64, Option<Tile>) {
     let side = p.width.max(p.height).max(1.0);
     if side * scale <= TILE_THRESHOLD.min(max_side) {
         return (i, scale, tag, None);
@@ -2583,6 +2696,11 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
     // the rest, as text far away is let go to bound memory.)
     let need_text = |p: &usize| !view.texts.contains_key(p) && !view.text_failed.contains(p);
     let mut text_pages: Vec<usize> = if hand { Vec::new() } else { visible_now.iter().copied().filter(need_text).collect() };
+    // A selection across pages copies and marks every page it covers, scrolled past or not.
+    if let Some(s) = view.selection {
+        let rest: Vec<usize> = s.pages().filter(|p| *p < info.pages.len()).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
+        text_pages.extend(rest);
+    }
     if view.find.as_ref().is_some_and(|f| !f.case_query.trim().is_empty()) {
         let n = info.pages.len();
         let rest: Vec<usize> = (0..n).map(|k| (cur + k) % n).filter(need_text).filter(|p| !text_pages.contains(p)).collect();
@@ -2601,7 +2719,7 @@ fn plan_renders(ui: &egui::Ui, view: &mut DocView, info: &DocInfo, renders: Page
 }
 
 /// Acts on the notice bar button that was clicked.
-fn apply_notice(app: &mut PdfCraftApp, index: usize, notice: Option<Notice>) {
+fn apply_notice(app: &mut PiDFApp, index: usize, notice: Option<Notice>) {
     match notice {
         #[cfg(not(target_arch = "wasm32"))]
         Some(Notice::Reload) => app.watch.reload_request = app.views.get(index).map(|view| view.id),
@@ -2640,7 +2758,7 @@ fn apply_notice(app: &mut PdfCraftApp, index: usize, notice: Option<Notice>) {
 /// tab is looked up by its view key (indices may have shifted since the click, and split view can
 /// show one document in two tabs), and the flag rides its own view, so a stale flag can never
 /// close the wrong tab. Whether a tab was closed (or asked about).
-fn close_requested_tab(app: &mut PdfCraftApp, index: usize) -> bool {
+fn close_requested_tab(app: &mut PiDFApp, index: usize) -> bool {
     let pending = app.views.get(index).filter(|v| v.close_requested).map(|v| v.view_key()).and_then(|key| app.tab_with_key(key));
     let Some(i) = pending else { return false };
     app.views[i].close_requested = false;
@@ -2735,11 +2853,12 @@ fn page_scroll_area(ui: &egui::Ui, view: &mut DocView, geometry: &ScrollGeometry
         // The page counts with its side gutters, which keep its edge clear of the floating
         // quick-action bar as the layout does.
         let (x, w) = (view.last_scroll.x, avail.width());
-        let (left, right) = (r.left() - SIDE, r.right() + SIDE);
+        let gutter = view.side();
+        let (left, right) = (r.left() - gutter, r.right() + gutter);
         // Turned by → / ← at an edge (`goto_side`): a page or spread wider than the window starts at
         // the edge the reader comes from.
         let row = shown_row(view, rects).iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union).unwrap_or(r);
-        let (row_left, row_right) = (row.left() - SIDE, row.right() + SIDE);
+        let (row_left, row_right) = (row.left() - gutter, row.right() + gutter);
         let target = match side {
             Some(from_right) if row_right - row_left > w => {
                 if from_right {
@@ -2893,10 +3012,10 @@ fn schedule_presentation_turn(ui: &egui::Ui, view: &mut DocView, click: Option<b
 /// Follows the link, or the bookmark's action, that was clicked. A link to another file comes
 /// back, to be opened once the document is no longer borrowed.
 pub(crate) fn follow_link(
-    app: &mut PdfCraftApp,
+    app: &mut PiDFApp,
     index: usize,
     target: Option<LinkTarget>,
-) -> Option<(pdfcraft_engine::DocId, String, pdfcraft_render::RemoteDestination)> {
+) -> Option<(pidf_engine::DocId, String, pidf_render::RemoteDestination)> {
     let view_id = app.views[index].id;
     match target? {
         LinkTarget::Page(p, dest) => {
@@ -2915,7 +3034,7 @@ pub(crate) fn follow_link(
 
 /// A finished marquee zoom, a signature rectangle drawn, or an empty signature field clicked.
 /// Returns the tool to go on with.
-fn finish_sign_requests(app: &mut PdfCraftApp, index: usize, mut tool: QuickTool) -> QuickTool {
+fn finish_sign_requests(app: &mut PiDFApp, index: usize, mut tool: QuickTool) -> QuickTool {
     if let Some(done) = app.views[index].marquee_done.take() {
         app.finish_marquee(index, done);
     }
@@ -2976,9 +3095,9 @@ fn shown_row(view: &DocView, rects: &[Rect]) -> Vec<usize> {
 }
 
 /// The pages' context menu, except in full screen, where a right-click turns back a page instead
-/// ([`presentation_click_state`]).
-fn page_context_menu(resp: &egui::Response, presenting: bool, add: impl FnOnce(&mut egui::Ui)) {
-    if !presenting {
+/// ([`presentation_click_state`]), or when the right-click was a link preview's (`shut`).
+fn page_context_menu(resp: &egui::Response, shut: bool, add: impl FnOnce(&mut egui::Ui)) {
+    if !shut {
         resp.context_menu(add);
     }
 }
@@ -3112,7 +3231,8 @@ fn tool_selects_text(tool: QuickTool, preparing: bool) -> bool {
         | QuickTool::Link
         | QuickTool::SignArea { .. }
         | QuickTool::MarqueeZoom
-        | QuickTool::Snapshot => false,
+        | QuickTool::Snapshot
+        | QuickTool::RecognizeArea => false,
     }
 }
 
@@ -3150,16 +3270,17 @@ fn refine_goto_point(mut scroll: egui::ScrollArea, view: &mut DocView, geometry:
 
 /// Where the `shown` pages sit in the scroll content, as how far the content starts into the
 /// layout and how tall it is. Scrolling continuously every page scrolls; otherwise only the
-/// current row does, the content being its bounding box plus margins. Pages that fit a view
+/// current row does, the content being its bounding box plus `margin` (none while full screen
+/// fills the screen). Pages that fit a view
 /// `view_height` tall sit in its middle, the spare height shared above and below (#5708): the
 /// content fills the view, so there is nothing to scroll, and starts on a whole physical pixel
 /// as the layout's pages do, or their edges would blur and the seams between them open.
-fn vertical_placement(continuous: bool, rects: &[Rect], shown: &[usize], view_height: f32, pixels_per_point: f32) -> (f32, f32) {
+fn vertical_placement(continuous: bool, rects: &[Rect], shown: &[usize], view_height: f32, margin: f32, pixels_per_point: f32) -> (f32, f32) {
     let Some(r) = shown.iter().filter_map(|&i| rects.get(i)).copied().reduce(Rect::union) else { return (0.0, 0.0) };
     if fits_height(r, view_height, pixels_per_point) {
         return (((r.center().y - view_height / 2.0) * pixels_per_point).round() / pixels_per_point, view_height);
     }
-    if continuous { (0.0, r.bottom() + MARGIN) } else { (r.top() - MARGIN, r.height() + 2.0 * MARGIN) }
+    if continuous { (0.0, r.bottom() + margin) } else { (r.top() - margin, r.height() + 2.0 * margin) }
 }
 
 /// Whether the pages in `r` show whole in a view `view_height` tall, without their margins.
@@ -3173,7 +3294,7 @@ fn fits_height(r: Rect, view_height: f32, pixels_per_point: f32) -> bool {
 /// Draws the document tab at `index`: its notice bars, then its pages (or the Organize grid) in a
 /// scroll area with this frame's zoom, scrolling, tool input, overlays (form fields, comments,
 /// signature badges and sign tabs) and render requests.
-pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
+pub fn document_area(app: &mut PiDFApp, index: usize, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let can_paste_key = egui::Id::unique("can-paste-image");
     let can_paste_image = if ui.input(|i| i.pointer.secondary_pressed()) {
@@ -3243,6 +3364,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // No dialog, close prompt or palette over the page: only then does page input count.
     let modal = app.modal_open();
     let unobstructed = !modal && !app.palette_open;
+    let over_pages = app.over_pages(ui.ctx());
     // A menu click can open a dialog after the frame's first look.
     app.page_keys = app.page_keys.also(app.covers_pages());
     let keys = app.page_keys;
@@ -3303,7 +3425,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     // row, the jump to the new page scrolled both out of view, a blank frame on every turn forward.
     let row = shown_row(view, &rects);
     let visible_pages: Vec<usize> = if view.continuous { (0..rects.len()).collect() } else { row.clone() };
-    let (y_shift, content_h) = vertical_placement(view.continuous, &rects, &visible_pages, avail.height(), ui.ctx().pixels_per_point());
+    let (y_shift, content_h) =
+        vertical_placement(view.continuous, &rects, &visible_pages, avail.height(), view.margin(), ui.ctx().pixels_per_point());
 
     let mut scroll = page_scroll_area(
         ui,
@@ -3348,7 +3471,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     };
     let custom_line = custom_stamp.as_ref().and_then(|cs| cs.line.as_deref()).map(|t| app.session.stamp_line(t, &author));
     let mut open_props: Option<(usize, usize)> = None;
-    let mut recolour: Option<pdfcraft_engine::Rgb> = None;
+    let mut recolour: Option<pidf_engine::Rgb> = None;
     // The table being set up in its window, shown on its own document's page.
     let table_preview = app.field_table_draft.as_mut().filter(|d| d.doc == view.id).and_then(|d| Some(d.preview(info.pages.get(d.page)?, &form)));
     let can_modify = doc.allows_modification();
@@ -3371,8 +3494,15 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     scroll = refine_goto_point(scroll, view, &ScrollGeometry { rects: &rects, y_shift, content_w, content_h, avail, middle_gesture, hand });
     let selection_wheel = view.selection_drag && navigation_enabled && unobstructed && !single_paging && ui.rect_contains_pointer(avail);
     let prepare_tab_order = (preparing && view.prepare.show_tab_numbers).then(|| crate::forms_ui::tab_order(&form, info));
+    // The reference graph, for previews of mentions with no link and of citation links (their
+    // entries): built in the background while either is wanted, dropped when the document changes.
+    let wanted = (app.inferred_previews || app.link_preview_hover) && tool == QuickTool::Select && view.presentation.is_none();
+    view.refs.update(ui.ctx(), doc, wanted);
     let env = PageEnv {
         added: &added,
+        link_preview_size: app.link_preview_size,
+        link_preview_hover: app.link_preview_hover,
+        inferred_previews: app.inferred_previews,
         allowed,
         animates,
         author: &author,
@@ -3409,6 +3539,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         middle_gesture,
         modal,
         navigation_enabled,
+        over_pages,
         paper,
         show_page_edge_shadows: app.show_page_edge_shadows,
         ppp,
@@ -3477,7 +3608,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         // below the window's top). Within a point, as for wheel paging, so layout rounding
         // can't hide an edge.
         let max_y = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        (page, out.state.clamped_offset().y <= MARGIN - view.page_gap() + 1.0, out.state.clamped_offset().y >= max_y - 1.0)
+        // Going to a page clamps at 0, which is where a page sits with no margin (full screen).
+        (page, out.state.clamped_offset().y <= (view.margin() - view.page_gap()).max(0.0) + 1.0, out.state.clamped_offset().y >= max_y - 1.0)
     });
     // Within a point, as above: at an edge of the scrolled content, or of the current page or
     // spread shown whole that way (in continuous view the content is as wide as the widest page,
@@ -3510,7 +3642,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     }
     let form_notice = view.forms.notice.take();
     // One crop, then back to selecting (as Acrobat does).
-    let cropped = view.pending_edit.as_ref().is_some_and(|e| matches!(e, pdfcraft_engine::Edit::SetPageBox { .. }));
+    let cropped = view.pending_edit.as_ref().is_some_and(|e| matches!(e, pidf_engine::Edit::SetPageBox { .. }));
     let mut tool = app.quick_tool;
     comments::keys(ui.ctx(), keys, view, info, &mut tool, allowed);
     if preparing {
@@ -3583,9 +3715,8 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         remote_open,
         form,
         generation,
-        avail,
     };
-    apply_frame_requests(app, index, ui, requests);
+    apply_frame_requests(app, index, requests);
 }
 
 /// What the frame's input asked the app to do, once the document is no longer borrowed.
@@ -3608,16 +3739,15 @@ struct FrameRequests {
     paste_comments_at: Option<(usize, [f64; 2])>,
     comment_notice: Option<&'static str>,
     /// A colour picked for every selected comment (Colour in the page's menu).
-    recolour: Option<pdfcraft_engine::Rgb>,
-    remote_open: Option<(pdfcraft_engine::DocId, String, pdfcraft_render::RemoteDestination)>,
-    form: Arc<Vec<pdfcraft_engine::FormField>>,
+    recolour: Option<pidf_engine::Rgb>,
+    remote_open: Option<(pidf_engine::DocId, String, pidf_render::RemoteDestination)>,
+    form: Arc<Vec<pidf_engine::FormField>>,
     generation: u64,
-    avail: Rect,
 }
 
 /// Opens the dialogs and runs the app commands the frame asked for.
 #[allow(clippy::cognitive_complexity)]
-fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, requests: FrameRequests) {
+fn apply_frame_requests(app: &mut PiDFApp, index: usize, requests: FrameRequests) {
     let FrameRequests {
         open_props,
         field_props,
@@ -3638,7 +3768,6 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
         remote_open,
         form,
         generation,
-        avail,
     } = requests;
     if let Some((page, at)) = app.views[index].comments.attach_at.take() {
         app.attach_file_comment(page, at);
@@ -3670,21 +3799,31 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
     if let Some((page, i)) = app.views[index].links.open_existing.take() {
         app.open_link_props(page, None, Some(i));
     }
-    if let Some((page, quads)) = app.views[index].pending_redaction.take() {
+    if std::mem::take(&mut app.views[index].redaction_refused) {
+        app.notify_tr("Part of the selected text is on a page whose text could not be read, so nothing was marked for redaction. Mark that page with a box instead.");
+    }
+    if let Some((made_by, marks, head)) = app.views[index].pending_redaction.take() {
         let author = app.comment_prefs.author.clone();
-        app.views[index].pending_edit = Some(if app.quick_tool == QuickTool::Comment(comments::CommentTool::Highlight) {
-            // An area highlight: a highlight over the box.
-            let style = app.comment_prefs.style(comments::CommentTool::Highlight);
-            pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
-                page,
-                shape: pdfcraft_engine::Shape::TextMarkup { kind: pdfcraft_engine::Markup::Highlight, quads },
-                style,
-                contents: String::new(),
-                author,
+        let edits: Vec<pidf_engine::Edit> = marks
+            .into_iter()
+            .map(|(page, quads)| {
+                if made_by == QuickTool::Comment(comments::CommentTool::Highlight) {
+                    // An area highlight: a highlight over the box.
+                    let style = app.comment_prefs.style(comments::CommentTool::Highlight);
+                    pidf_engine::Edit::AddAnnotation(pidf_engine::NewAnnotation {
+                        page,
+                        shape: pidf_engine::Shape::TextMarkup { kind: pidf_engine::Markup::Highlight, quads },
+                        style,
+                        contents: String::new(),
+                        author: author.clone(),
+                    })
+                } else {
+                    app.redact_prefs.mark(page, quads, &author)
+                }
             })
-        } else {
-            app.redact_prefs.mark(page, quads, &author)
-        });
+            .collect();
+        let edit = app.views[index].selection_marks_edit(edits, head);
+        app.views[index].pending_edit = edit;
     }
     match image_action {
         Some(crate::edit_text_ui::ImageAction::Replace(page, index)) => app.replace_page_image_dialog(page, index),
@@ -3732,7 +3871,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
         Some(PageMenuAction::Copy) => {
             if let Some(sel) = app.views[index].image_selection.clone() {
                 app.copy_page_image(sel.page, sel.index);
-            } else if app.views[index].selected_text().is_some() {
+            } else if app.views[index].selected_text().is_some() || app.views[index].selection_waits_for_text().is_some() {
                 app.execute("edit.copy");
             } else if let Some((page, at)) = app.views[index].comments.context_at
                 && let Some(doc) = app.session.get(app.views[index].id)
@@ -3771,7 +3910,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
         }
         Some(PageMenuAction::FlattenComments) => {
             app.views[index].comments.select(None);
-            app.views[index].pending_edit = Some(pdfcraft_engine::Edit::Flatten { comments: true, fields: false });
+            app.views[index].pending_edit = Some(pidf_engine::Edit::Flatten { comments: true, fields: false });
         }
         Some(PageMenuAction::AddBookmark) => {
             app.bookmark_action(crate::panels::BmAction::New);
@@ -3789,7 +3928,7 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
             app.add_image_dialog();
         }
         Some(PageMenuAction::DeletePage(page)) => {
-            app.views[index].pending_edit = Some(pdfcraft_engine::Edit::DeletePages { pages: vec![page] });
+            app.views[index].pending_edit = Some(pidf_engine::Edit::DeletePages { pages: vec![page] });
         }
         Some(PageMenuAction::ExportPdf) => {
             app.select_tool("export");
@@ -3843,14 +3982,6 @@ fn apply_frame_requests(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui, 
     }
     if let Some(notice) = comment_notice {
         app.notify_tr(notice);
-    }
-    // Read mode hides the tools (#2646), and full screen is the page and nothing else (#1459);
-    // the quick tools come back with the window.
-    // A document that hides the toolbars (`HideToolbar`) hides this one too.
-    if !app.hotbar_hidden() && !app.views.get(index).is_some_and(|v| v.interface.hidden.toolbar) {
-        // The page nearest the left edge, whose margin the bar sits in.
-        let page_left = app.views[index].screen_rects.iter().map(|(_, r)| r.left()).reduce(f32::min);
-        quick_bar(app, avail, page_left, ui);
     }
     if let Some((source, file, destination)) = remote_open {
         app.open_remote_link(source, file, destination);

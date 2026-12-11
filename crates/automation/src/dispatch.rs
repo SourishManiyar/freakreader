@@ -16,7 +16,7 @@ pub enum Content {
 /// moves to `(a·x + c·y + e, b·x + d·y + f)`) → the same motion in PDF user space, which is
 /// what `ImageEdit::Transform` applies after the image's placement. Both spaces are related by
 /// an affine map, so three corners of the crop box pin the result down.
-fn view_transform_to_user(info: &pdfcraft_render::PageInfo, m: [f64; 6]) -> Result<[f64; 6]> {
+fn view_transform_to_user(info: &pidf_render::PageInfo, m: [f64; 6]) -> Result<[f64; 6]> {
     let [a, b, c, d, e, f] = m;
     let det = a * d - b * c;
     if !m.iter().all(|v| v.is_finite()) || !det.is_finite() || det.abs() < 1e-9 {
@@ -69,10 +69,23 @@ impl Automation {
                 self.apply(&a, edit)?
             }
             "page_render" => return self.page_render(&a),
+            "link_preview" => return self.link_preview(&a),
             "model_render" => return self.model_render(&a),
             "comment_image_preview" => return self.comment_image_preview(&a),
             "text_extract" => self.text_extract(&a)?,
             "text_word_count" => self.text_word_count(&a)?,
+            "text_glyph_details" => self.text_glyph_details(&a)?,
+            "page_layout" => self.page_layout(&a)?,
+            "doc_sections" => self.doc_sections(&a)?,
+            "doc_blocks" => self.doc_blocks(&a)?,
+            "doc_references" => self.doc_references(&a)?,
+            "doc_bibliography" => self.doc_bibliography(&a)?,
+            "ui_theme_get" => self.ui_theme_get(&a)?,
+            "ui_theme_validate" => self.ui_theme_validate(&a)?,
+            "ui_theme_set" => self.ui_theme_set(&a)?,
+            "ui_preset_save" => self.ui_preset_save(&a)?,
+            "ui_preset_list" => self.ui_preset_list(&a)?,
+            "ui_preset_apply" => self.ui_preset_apply(&a)?,
             "text_find" => self.text_find(&a)?,
             "text_replace" => self.text_replace(&a)?,
             "page_rotate" => {
@@ -86,18 +99,18 @@ impl Automation {
                     None => (0..doc.info.pages.len()).collect(),
                 };
                 let parity = match a.opt_str("subset")?.unwrap_or("all") {
-                    "all" => pdfcraft_engine::PageParity::Both,
-                    "even" => pdfcraft_engine::PageParity::Even,
-                    "odd" => pdfcraft_engine::PageParity::Odd,
+                    "all" => pidf_engine::PageParity::Both,
+                    "even" => pidf_engine::PageParity::Even,
+                    "odd" => pidf_engine::PageParity::Odd,
                     s => return Err(ToolError::InvalidArgs(format!("unknown subset {s:?} (all, even, odd)"))),
                 };
                 let orientation = match a.opt_str("orientation")?.unwrap_or("all") {
-                    "all" => pdfcraft_engine::PageOrientation::Both,
-                    "landscape" => pdfcraft_engine::PageOrientation::Landscape,
-                    "portrait" => pdfcraft_engine::PageOrientation::Portrait,
+                    "all" => pidf_engine::PageOrientation::Both,
+                    "landscape" => pidf_engine::PageOrientation::Landscape,
+                    "portrait" => pidf_engine::PageOrientation::Portrait,
                     o => return Err(ToolError::InvalidArgs(format!("unknown orientation {o:?} (all, landscape, portrait)"))),
                 };
-                let pages = pdfcraft_engine::filter_pages(&self.doc(&a)?.info, &base, parity, orientation);
+                let pages = pidf_engine::filter_pages(&self.doc(&a)?.info, &base, parity, orientation);
                 if pages.is_empty() {
                     return Err(failed("no pages match the filters"));
                 }
@@ -126,8 +139,8 @@ impl Automation {
                     Some(l) => return Err(ToolError::InvalidArgs(format!("level must be between 0 and 100, not {l}"))),
                 };
                 let look = match a.opt_str("mode")? {
-                    None => pdfcraft_engine::camera_clean::Look::Colour,
-                    Some(m) => pdfcraft_engine::camera_clean::Look::from_name(m)
+                    None => pidf_engine::camera_clean::Look::Colour,
+                    Some(m) => pidf_engine::camera_clean::Look::from_name(m)
                         .ok_or_else(|| ToolError::InvalidArgs(format!("unknown mode {m:?} (original, colour, greyscale, bw)")))?,
                 };
                 self.session.enhance_camera_page_at(id, page, corners, look, level).map_err(failed)?;
@@ -177,7 +190,7 @@ impl Automation {
             "doc_inspect" => self.doc_inspect(&a)?,
             "render_preview" => return self.render_preview(&a),
             "page_number" => {
-                use pdfcraft_organize::LabelStyle as L;
+                use pidf_organize::LabelStyle as L;
                 let n = self.doc(&a)?.info.pages.len();
                 let (from, to) = (a.int("from")?, a.int("to")?);
                 if from < 1 || to < from || to as usize > n {
@@ -263,13 +276,9 @@ impl Automation {
                     _ => self.apply(&a, Edit::Batch { label: "Style".into(), edits })?,
                 }
             }
-            "bookmark_from_structure" => {
-                let mut out = self.apply(&a, Edit::BookmarksFromStructure)?;
-                let listing = self.bookmark_listing(&a)?;
-                out["bookmarks"] = listing["bookmarks"].clone();
-                out["next"] = listing["next"].clone();
-                out
-            }
+            "bookmark_rows" => self.bookmark_rows(&a)?,
+            "bookmark_edit_rows" => self.bookmark_edit_rows(&a)?,
+            "bookmark_create_toc" => self.bookmark_create_toc(&a)?,
             "text_styles" => {
                 // The samples are the document's text, as text_lines is.
                 let doc = self.doc_to_copy(&a)?;
@@ -316,6 +325,7 @@ impl Automation {
                 self.apply(&a, Edit::DuplicatePages { pages, at })?
             }
             "page_set_box" => self.page_set_box(&a)?,
+            "page_split_spreads" => self.page_split_spreads(&a)?,
             "page_transition_set" => self.page_transition_set(&a)?,
             "doc_create" => self.doc_create(&a)?,
             "xfa_to_static" => self.apply(&a, Edit::XfaToStatic)?,
@@ -420,7 +430,7 @@ impl Automation {
                     write_atomic(&path, &bytes)?;
                     json!({ "path": path.to_string_lossy(), "format": ext, "bytes": bytes.len() })
                 } else {
-                    use pdfcraft_engine::ImageEdit;
+                    use pidf_engine::ImageEdit;
                     let change = match a.str("action")? {
                         "move" => {
                             let r: Vec<f64> =
@@ -463,10 +473,10 @@ impl Automation {
                             ImageEdit::Flip { horizontal: horizontal ^ (info.rotation % 180 == 90) }
                         }
                         "delete" => ImageEdit::Delete,
-                        "bring_to_front" => ImageEdit::Arrange(pdfcraft_engine::ArrangeOrder::BringToFront),
-                        "send_to_back" => ImageEdit::Arrange(pdfcraft_engine::ArrangeOrder::SendToBack),
-                        "bring_forward" => ImageEdit::Arrange(pdfcraft_engine::ArrangeOrder::BringForward),
-                        "send_backward" => ImageEdit::Arrange(pdfcraft_engine::ArrangeOrder::SendBackward),
+                        "bring_to_front" => ImageEdit::Arrange(pidf_engine::ArrangeOrder::BringToFront),
+                        "send_to_back" => ImageEdit::Arrange(pidf_engine::ArrangeOrder::SendToBack),
+                        "bring_forward" => ImageEdit::Arrange(pidf_engine::ArrangeOrder::BringForward),
+                        "send_backward" => ImageEdit::Arrange(pidf_engine::ArrangeOrder::SendBackward),
                         "remove_crop" => ImageEdit::RemoveCrop,
                         "ungroup" => ImageEdit::Ungroup,
                         "replace" => {
@@ -532,9 +542,9 @@ impl Automation {
                 } else if let Some(root) = &self.root {
                     vec![root.clone()]
                 } else {
-                    pdfcraft_engine::text_fonts::installed_directories()
+                    pidf_engine::text_fonts::installed_directories()
                 };
-                json!({"fonts": pdfcraft_engine::text_fonts::discover(&roots).into_iter().map(|f| json!({"path":f.path,"family":f.family,"font":f.face})).collect::<Vec<_>>()})
+                json!({"fonts": pidf_engine::text_fonts::discover(&roots).into_iter().map(|f| json!({"path":f.path,"family":f.family,"font":f.face})).collect::<Vec<_>>()})
             }
             "text_font_import" => {
                 let page = self.page(&a)?;
@@ -571,7 +581,7 @@ impl Automation {
                 let index = self.paragraph_index(doc.id, page, k, &blocks)?;
                 let source = blocks.get(index).ok_or_else(|| ToolError::InvalidArgs("paragraph is out of range".into()))?;
                 let text = a.opt_str("text")?.unwrap_or(&source.editor_text);
-                let style = pdfcraft_engine::BlockStyle {
+                let style = pidf_engine::BlockStyle {
                     size: a.opt_num("size")?,
                     width: a.opt_num("width")?,
                     resource: a.opt_str("font_resource")?.map(str::to_owned),
@@ -607,7 +617,7 @@ impl Automation {
                     None if width.is_some() => block.reflow_text.clone(),
                     None => block.text,
                 };
-                let mut style = pdfcraft_engine::BlockStyle {
+                let mut style = pidf_engine::BlockStyle {
                     ranges: parse_style_ranges(a.get("ranges"))?,
                     resource: a.opt_str("font_resource")?.map(str::to_owned),
                     bold: a.opt_bool("bold")?,
@@ -625,9 +635,9 @@ impl Automation {
                 }
                 if let Some(f) = a.opt_str("font")? {
                     let family = match f {
-                        "helvetica" => pdfcraft_engine::FontFamily::Helvetica,
-                        "times" => pdfcraft_engine::FontFamily::Times,
-                        "courier" => pdfcraft_engine::FontFamily::Courier,
+                        "helvetica" => pidf_engine::FontFamily::Helvetica,
+                        "times" => pidf_engine::FontFamily::Times,
+                        "courier" => pidf_engine::FontFamily::Courier,
                         other => return Err(ToolError::InvalidArgs(format!("unknown font {other:?} (helvetica, times, courier)"))),
                     };
                     style.family = Some((family, a.opt_bool("bold")?.unwrap_or(false), a.opt_bool("italic")?.unwrap_or(false)));
@@ -730,6 +740,7 @@ impl Automation {
             "printer_options" => self.printer_options(&a)?,
             "printer_papers" => self.printer_papers(&a)?,
             "link_list" => self.link_list(&a)?,
+            "dest_list" => self.dest_list(&a)?,
             "link_open" => self.link_open(&a)?,
             "link_add" => self.link_add(&a)?,
             "link_edit" => self.link_edit(&a)?,
@@ -755,7 +766,7 @@ impl Automation {
                     Some(n) => n.to_string(),
                     None => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 };
-                let mime = pdfcraft_engine::mime_for_name(&name).map(str::to_string);
+                let mime = pidf_engine::mime_for_name(&name).map(str::to_string);
                 let description = a.opt_str("description")?.map(str::to_string);
                 // Only the document-level keys: an annotation attachment of the same name is not the new one.
                 let before = document_attachment_keys(self.doc(&a)?);
@@ -780,13 +791,13 @@ impl Automation {
                     .attachments
                     .iter()
                     .filter_map(|attachment| match &attachment.source {
-                        pdfcraft_render::AttachmentSource::Document { key: attachment_key }
+                        pidf_render::AttachmentSource::Document { key: attachment_key }
                             if key.is_some_and(|key| key == attachment_key) || name.is_some_and(|name| name == attachment.name) =>
                         {
                             Some(attachment_key.clone())
                         }
-                        pdfcraft_render::AttachmentSource::Document { .. } => None,
-                        pdfcraft_render::AttachmentSource::Annotation { .. } => None,
+                        pidf_render::AttachmentSource::Document { .. } => None,
+                        pidf_render::AttachmentSource::Annotation { .. } => None,
                     })
                     .collect();
                 let key = match keys.as_slice() {
@@ -814,9 +825,9 @@ impl Automation {
             "doc_audit_redactions" => self.doc_audit_redactions(&a)?,
             "fill_sign_add" => self.fill_sign_add(&a)?,
             "fill_sign_date_format" => self.fill_sign_date_format(&a)?,
-            "measure_distance" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Distance)?,
-            "measure_perimeter" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Perimeter)?,
-            "measure_area" => self.measurement_add(&a, pdfcraft_engine::measure::Kind::Area)?,
+            "measure_distance" => self.measurement_add(&a, pidf_engine::measure::Kind::Distance)?,
+            "measure_perimeter" => self.measurement_add(&a, pidf_engine::measure::Kind::Perimeter)?,
+            "measure_area" => self.measurement_add(&a, pidf_engine::measure::Kind::Area)?,
             "measure_info" => self.measurement_info(&a)?,
             "measure_list" => self.measurement_list(&a)?,
             "measure_scale" => self.measurement_scale(&a)?,
@@ -854,8 +865,8 @@ impl Automation {
             "pdfa_convert" => self.pdfa_convert(&a)?,
             "standards_remove_id" => {
                 let standard = match a.str("standard")? {
-                    "pdfa" => pdfcraft_engine::Standard::PdfA,
-                    "pdfx" => pdfcraft_engine::Standard::PdfX,
+                    "pdfa" => pidf_engine::Standard::PdfA,
+                    "pdfx" => pidf_engine::Standard::PdfX,
                     other => return Err(ToolError::InvalidArgs(format!("standard must be pdfa or pdfx, not {other}"))),
                 };
                 self.apply(&a, Edit::RemoveStandardId { standard })?
@@ -867,6 +878,7 @@ impl Automation {
             "ocr_status" => self.ocr_status()?,
             "ocr_recognize_files" => self.ocr_recognize_files(&a)?,
             "ocr_words" => self.ocr_words(&a)?,
+            "ocr_area_text" => self.ocr_area_text(&a)?,
             "ocr_review_apply" => self.ocr_review_apply(&a)?,
             "ocr_dictionary" => self.ocr_dictionary(&a)?,
             "accessibility_report" => self.a11y_report(&a)?,
@@ -887,10 +899,10 @@ impl Automation {
             "sign_document" => self.sign_document(&a)?,
             "sign_keychain_ids" => {
                 #[cfg(target_os = "macos")]
-                let ids: Vec<Value> = pdfcraft_engine::sign::keychain::identities(None)
+                let ids: Vec<Value> = pidf_engine::sign::keychain::identities(None)
                     .map_err(failed)?
                     .iter()
-                    .map(|id| json!({ "id": pdfcraft_engine::sign::keychain::reference(&id.certificate), "certificate": super::signing::cert_json(&id.certificate) }))
+                    .map(|id| json!({ "id": pidf_engine::sign::keychain::reference(&id.certificate), "certificate": super::signing::cert_json(&id.certificate) }))
                     .collect();
                 #[cfg(not(target_os = "macos"))]
                 let ids: Vec<Value> = Vec::new();
@@ -899,11 +911,11 @@ impl Automation {
             "sign_windows_ids" => {
                 #[cfg(target_os = "windows")]
                 let (ids, unusable): (Vec<Value>, Vec<Value>) = {
-                    let listing = pdfcraft_engine::sign::windows::list().map_err(failed)?;
+                    let listing = pidf_engine::sign::windows::list().map_err(failed)?;
                     let ids = listing
                         .ids
                         .iter()
-                        .map(|id| json!({ "id": pdfcraft_engine::sign::windows::reference(&id.certificate), "certificate": super::signing::cert_json(&id.certificate) }))
+                        .map(|id| json!({ "id": pidf_engine::sign::windows::reference(&id.certificate), "certificate": super::signing::cert_json(&id.certificate) }))
                         .collect();
                     let unusable = listing
                         .unusable
@@ -936,7 +948,7 @@ impl Automation {
     /// `text_script`: Format text ▸ Superscript or Subscript on a paragraph, or on a byte range
     /// of its editor text, written as `text_edit` writes the paragraph.
     fn text_script(&mut self, a: &Args) -> Result<Value> {
-        use pdfcraft_engine::text_script::{Script, toggle};
+        use pidf_engine::text_script::{Script, toggle};
         let name = a.str("script")?;
         let script = match name {
             "superscript" => Script::Super,
@@ -990,11 +1002,11 @@ impl Automation {
             None => Vec::new(),
         };
         let level = match a.opt_int("level")? {
-            None => pdfcraft_engine::scan_clean::ScanCleanSettings::default().level,
+            None => pidf_engine::scan_clean::ScanCleanSettings::default().level,
             Some(l @ 0..=100) => l as u8,
             Some(l) => return Err(ToolError::InvalidArgs(format!("level must be between 0 and 100, not {l}"))),
         };
-        let mut settings = pdfcraft_engine::scan_clean::ScanCleanSettings::at(level);
+        let mut settings = pidf_engine::scan_clean::ScanCleanSettings::at(level);
         if let Some(on) = a.opt_bool("edge_shadows")? {
             settings.edge_shadows = on;
         }

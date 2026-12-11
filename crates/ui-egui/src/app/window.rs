@@ -1,6 +1,6 @@
-use super::{PdfCraftApp, QuickTool};
+use super::{PiDFApp, QuickTool};
 
-impl PdfCraftApp {
+impl PiDFApp {
     /// Whether the app draws the window's title bar, buttons and resize edges: the desktop leaves
     /// the frame to the app and Use system title bar is off.
     pub fn draws_window_frame(&self) -> bool {
@@ -44,6 +44,7 @@ impl PdfCraftApp {
         self.full_screen = on;
         for view in &mut self.views {
             if on {
+                view.full_screen_fill = self.view_defaults.full_screen_fill;
                 view.enter_presentation();
             } else {
                 view.leave_presentation();

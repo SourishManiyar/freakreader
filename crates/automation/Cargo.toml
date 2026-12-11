@@ -1,6 +1,6 @@
 [package]
-name = "pdfcraft-automation"
-description = "Agent control for PdfCraft: a headless tool set over the engine and an MCP server"
+name = "pidf-automation"
+description = "Agent control for PiDF: a headless tool set over the engine and an MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,13 +9,15 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-pdfcraft-engine = { workspace = true }
-pdfcraft-cos = { workspace = true }
-pdfcraft-render = { workspace = true }
-pdfcraft-organize = { workspace = true }
-pdfcraft-platform = { workspace = true }
-pdfcraft-prc = { workspace = true }
-pdfcraft-prc-render = { workspace = true }
+pidf-engine = { workspace = true }
+pidf-cos = { workspace = true }
+pidf-render = { workspace = true }
+pidf-organize = { workspace = true }
+pidf-platform = { workspace = true }
+# Theme files and layout presets, GUI-free (xtask layers GUI_FREE).
+pidf-ui-common = { workspace = true }
+pidf-prc = { workspace = true }
+pidf-prc-render = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
 tempfile = "3.27"
@@ -30,11 +32,11 @@ mcp = ["dep:base64"]
 [dev-dependencies]
 # Synthetic printer profiles for the app-managed print colour tests.
 craft-cms = { workspace = true }
-pdfcraft-fonts = { workspace = true }
+pidf-fonts = { workspace = true }
 png = "0.18"
 flate2.workspace = true
-pdfcraft-model = { workspace = true }
-pdfcraft-xfa = { workspace = true }
+pidf-model = { workspace = true }
+pidf-xfa = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

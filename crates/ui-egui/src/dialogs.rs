@@ -1,17 +1,17 @@
-//! Modal dialogs: Document Properties, Keyboard Shortcuts, About (with the Contributors and Models credits).
+//! Modal dialogs: Document Properties, Keyboard Shortcuts, About.
 
 use egui::{Align, Layout};
 
 use crate::theme::{self, Tokens};
-use pdfcraft_engine::Edit;
+use pidf_engine::Edit;
 
-use crate::{CloseRequest, Dialog, PdfCraftApp, PropsTab, panels::human_size, widgets};
+use crate::{CloseRequest, Dialog, PiDFApp, PropsTab, panels::human_size, widgets};
 
 pub(super) mod appearance;
 pub mod bookmark_styles_ui;
 pub(super) mod comment_props;
 pub(super) mod convert_colours_ui;
-pub(super) mod credits;
+mod customize_section;
 pub(super) mod hairlines_ui;
 pub(super) mod marks_ui;
 pub(super) mod pageboxes;
@@ -20,6 +20,7 @@ pub(super) mod preferences;
 pub(super) mod printer_marks_ui;
 mod prompts;
 pub(super) mod protect;
+pub(super) mod spreads;
 pub(super) mod standards_ui;
 pub(super) mod word_count_ui;
 
@@ -33,7 +34,7 @@ use crate::properties_session::INFO_KEYS;
 
 /// Drop (and zeroize) password drafts as soon as their owning dialog is inactive.
 /// Commands and control requests also call this: close/reopen can happen between frames.
-pub(crate) fn discard_inactive_password_drafts(app: &mut PdfCraftApp) {
+pub(crate) fn discard_inactive_password_drafts(app: &mut PiDFApp) {
     if app.dialog != Some(Dialog::Protect) {
         app.protect_draft = Default::default();
     }
@@ -57,6 +58,7 @@ struct Pending {
     link_command: Option<&'static str>,
     protect_now: bool,
     boxes_now: bool,
+    spreads_now: bool,
     printer_marks_now: bool,
     colours_now: bool,
     fix_hairlines_now: bool,
@@ -75,8 +77,8 @@ struct Pending {
     summarize_now: bool,
     optimize_now: bool,
     duplicate_now: Option<Edit>,
-    page_props_now: Option<(pdfcraft_engine::DocId, u64, Edit)>,
-    attachment_description_now: Option<(pdfcraft_engine::DocId, Edit)>,
+    page_props_now: Option<(pidf_engine::DocId, u64, Edit)>,
+    attachment_description_now: Option<(pidf_engine::DocId, Edit)>,
     replace_now: bool,
     open_revision: Option<usize>,
     a11y_now: bool,
@@ -91,7 +93,7 @@ struct Pending {
     next: Option<Dialog>,
 }
 
-pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
+pub fn show(app: &mut PiDFApp, ctx: &egui::Context) {
     // The page sets hover cursors from the raw pointer position (form fields, links, comments)
     // before any dialog is drawn, and nothing under a modal's backdrop takes clicks. Start from
     // the arrow; the modal's own widgets set theirs as they are drawn.
@@ -106,13 +108,12 @@ pub fn show(app: &mut PdfCraftApp, ctx: &egui::Context) {
 }
 
 /// Draw the active modal dialog and apply the action the user chose.
-fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
+fn dialogs(app: &mut PiDFApp, ctx: &egui::Context) {
     password(app, ctx);
     save_prompt(app, ctx);
     link_prompt(app, ctx);
     remote_link_prompt(app, ctx);
     full_screen_prompt(app, ctx);
-    crate::updates::dialog(app, ctx);
     if app.dialog != Some(Dialog::WordCount) {
         app.word_count_draft.cancel();
     }
@@ -153,15 +154,17 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     let remeasure = ctx.data(|d| d.get_temp::<Dialog>(shown)) != Some(kind);
     ctx.data_mut(|d| d.insert_temp(shown, kind));
     let modal = widgets::show_modal_sized(ctx, "dialog", remeasure, |ui| {
-        ui.set_width(match dialog {
+        // Each dialog's own width, or the window's in a narrower window.
+        let wanted = match dialog {
             Dialog::Properties(_) => 640.0,
             Dialog::Print => 820.0,
             Dialog::FieldProps | Dialog::BulkFieldProps => 600.0,
-            Dialog::Preferences => 610.0,
+            Dialog::Preferences => PREFERENCES_WIDTH,
             Dialog::About => 820.0,
             Dialog::PinTool => 540.0,
             _ => 520.0,
-        });
+        };
+        ui.set_width(widgets::dialog_width(ui.ctx(), wanted));
         if dialog_body(ui, app, dialog, &mut req) {
             dialog_footer(ui, app, dialog, &mut req);
         }
@@ -170,7 +173,7 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
 }
 
 /// The dialog's content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) -> bool {
+fn dialog_body(ui: &mut egui::Ui, app: &mut PiDFApp, dialog: Dialog, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     match dialog {
         Dialog::WordCount => {
@@ -479,6 +482,12 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             req.close = req.apply || cancel;
             return false;
         }
+        Dialog::SplitSpreads => {
+            let (go, cancel) = crate::spreads::body(ui, app, &t);
+            req.spreads_now = go;
+            req.close = go || cancel;
+            return false;
+        }
         Dialog::Protect => {
             let (go, cancel) = crate::protect::body(ui, app, &t);
             req.apply = go;
@@ -538,11 +547,13 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
 }
 
 /// `Dialog::Properties(tab)` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending, tab: PropsTab) -> bool {
+fn dialog_properties(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending, tab: PropsTab) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(tl!("Document Properties")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
+        // Tabs carry their own padding, as in the mode bar.
+        ui.spacing_mut().item_spacing.x = 2.0;
         for (tb, label) in [
             (PropsTab::Description, tl!("Description")),
             (PropsTab::InitialView, tl!("Initial View")),
@@ -621,7 +632,7 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                 row(ui, "PDF producer", i.producer.clone().unwrap_or_default());
             }
             PropsTab::InitialView => {
-                use pdfcraft_engine::{InitialLayout as L, Magnification as M, Navigation as N};
+                use pidf_engine::{InitialLayout as L, Magnification as M, Navigation as N};
                 let editable = doc.allows_modification();
                 let pages = i.pages.len();
                 let Some((_, v)) = app.view_draft.as_mut() else { return };
@@ -836,7 +847,7 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
                 // An entry the list leaves out (not text, only padding, or past its 256) keeps its value.
                 let file_props = doc.custom_info();
                 let unlisted = doc.has_info(&name) && !file_props.iter().any(|(k, _)| *k == name);
-                let refused = pdfcraft_engine::check_custom_key(&name).err().filter(|_| !name.is_empty()).map(|e| e.to_string());
+                let refused = pidf_engine::check_custom_key(&name).err().filter(|_| !name.is_empty()).map(|e| e.to_string());
                 ui.label("");
                 // A file can hold a custom name that `check_custom_key` refuses, such as one
                 // with a space: the tab lists it, and Add, Update and Delete stay off for it.
@@ -970,7 +981,7 @@ fn dialog_properties(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending
 }
 
 /// `Dialog::Split` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_split(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_split(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(tl!("Split document")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
@@ -1011,16 +1022,14 @@ fn dialog_split(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> 
         widgets::radio_value(ui, &mut draft.mode, M::Selection, tl!("Before each selected page (select pages in Organize)"))
     });
     let plan = match draft.mode {
-        M::Pages => crate::SplitPlan::By(pdfcraft_engine::SplitBy::PageCount(draft.every)),
-        M::Selection => crate::SplitPlan::By(pdfcraft_engine::SplitBy::Before(selected)),
+        M::Pages => crate::SplitPlan::By(pidf_engine::SplitBy::PageCount(draft.every)),
+        M::Selection => crate::SplitPlan::By(pidf_engine::SplitBy::Before(selected)),
         M::Size => crate::SplitPlan::Size((draft.size_mb * 1_048_576.0) as usize),
         M::Bookmarks => crate::SplitPlan::Bookmarks,
     };
     let files = match &plan {
-        crate::SplitPlan::By(by) => Some(pdfcraft_engine::split_ranges(n, by).len()),
-        crate::SplitPlan::Bookmarks => {
-            Some(pdfcraft_engine::split_ranges(n, &pdfcraft_engine::SplitBy::Before(marks.iter().map(|m| m.0).collect())).len())
-        }
+        crate::SplitPlan::By(by) => Some(pidf_engine::split_ranges(n, by).len()),
+        crate::SplitPlan::Bookmarks => Some(pidf_engine::split_ranges(n, &pidf_engine::SplitBy::Before(marks.iter().map(|m| m.0).collect())).len()),
         crate::SplitPlan::Size(_) => None,
     };
     ui.add_space(8.0);
@@ -1042,7 +1051,7 @@ fn dialog_split(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> 
 }
 
 /// `Dialog::ReplacePages` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_replace_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_replace_pages(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     let count = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.info.pages.len()).unwrap_or(1).max(1);
     let Some(d) = app.replace_draft.as_mut() else {
@@ -1097,7 +1106,7 @@ fn dialog_replace_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pend
 }
 
 /// `Dialog::RedactProps` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_redact_props(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_redact_props(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut prefs = app.redact_prefs.clone();
     let (ok, cancel) = crate::redact_ui::props_body(ui, &mut prefs, &t);
@@ -1116,7 +1125,7 @@ fn dialog_redact_props(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendi
 }
 
 /// `Dialog::Extract` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_extract(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_extract(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let (selected, total) = app.active_ids().map_or((Vec::new(), 0), |(i, _)| (app.views[i].target_pages(), app.views[i].page_count()));
     ui.label(egui::RichText::new(tl!("Extract pages")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
@@ -1164,8 +1173,8 @@ fn dialog_extract(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -
 }
 
 /// `Dialog::RotatePages` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_rotate_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
-    use pdfcraft_engine::{PageOrientation as O, PageParity as P};
+fn dialog_rotate_pages(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
+    use pidf_engine::{PageOrientation as O, PageParity as P};
     let n = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(1, |d| d.info.pages.len());
     let d = &mut app.rotate_draft;
     let mut typing_to = false;
@@ -1243,7 +1252,7 @@ fn dialog_rotate_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendi
 }
 
 /// `Dialog::DuplicateField` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_duplicate_field(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_duplicate_field(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let n = app.active_ids().and_then(|(_, id)| app.session.get(id)).map_or(1, |d| d.info.pages.len());
     let Some(d) = app.duplicate_draft.as_mut() else {
         req.close = true;
@@ -1280,7 +1289,7 @@ fn dialog_duplicate_field(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pe
 }
 
 /// `Dialog::CertificateViewer` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_certificate_viewer(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_certificate_viewer(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.set_width(700.0);
     let trusted = app.session.trusted_certificates().to_vec();
@@ -1301,7 +1310,7 @@ fn dialog_certificate_viewer(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut
 }
 
 /// `Dialog::SummarizeComments` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_summarize_comments(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_summarize_comments(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     ui.label(egui::RichText::new(tl!("Summarize Options")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     ui.label(tl!("Choose a layout:"));
@@ -1310,7 +1319,7 @@ fn dialog_summarize_comments(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut
     ui.horizontal(|ui| {
         ui.label(tl!("Sort comments by:"));
         craft_ui::ComboBox::from_id_salt("summary-sort").selected_text(tl!(app.summary_sort.name())).show_ui(ui, |ui| {
-            for s in pdfcraft_engine::SummarySort::ALL {
+            for s in pidf_engine::SummarySort::ALL {
                 ui.selectable_value(&mut app.summary_sort, s, tl!(s.name()));
             }
         });
@@ -1330,7 +1339,7 @@ fn dialog_summarize_comments(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut
 
 /// `Dialog::LockSignatures` content (#2149). Returns `false` when it has its own buttons and no
 /// footer is wanted.
-fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     ui.label(egui::RichText::new(tl!("Lock your signature into the page?")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     ui.label(tl!("A placed signature is a comment until it is locked: anyone with a PDF editor can move or remove it. Locking makes your Fill & Sign text, marks and signatures part of the page."));
@@ -1354,7 +1363,7 @@ fn dialog_lock_signatures(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pe
 }
 
 /// `Dialog::Revert` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_revert(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let name = app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|d| d.name.clone()).unwrap_or_default();
     ui.label(egui::RichText::new(tl!("Revert")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
@@ -1376,7 +1385,7 @@ fn dialog_revert(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) ->
 }
 
 /// `Dialog::OverwriteChanged` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_overwrite_changed(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_overwrite_changed(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     let name = app.pending_overwrite.as_ref().and_then(|p| app.session.get(p.id)).map(|d| d.name.clone()).unwrap_or_default();
     #[cfg(target_arch = "wasm32")]
@@ -1405,7 +1414,7 @@ fn dialog_overwrite_changed(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut 
 }
 
 /// `Dialog::Print` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_print(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_print(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     let Some((i, id)) = app.active_ids() else {
         req.close = true;
@@ -1437,7 +1446,7 @@ fn dialog_print(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> 
 }
 
 /// `Dialog::Signature` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_signature(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     let (go, cancel, browse) =
         crate::fill_sign::signature_pad(ui, &t, &mut app.signature_draft, &mut app.signature_preview, &mut app.signature_photo);
@@ -1463,8 +1472,11 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
 }
 
 /// `Dialog::Preferences` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
-    ui.set_width(610.0);
+/// The width Preferences asks for (narrower in a narrower window: [`widgets::dialog_width`]).
+const PREFERENCES_WIDTH: f32 = 610.0;
+
+fn dialog_preferences(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
+    ui.set_width(widgets::dialog_width(ui.ctx(), PREFERENCES_WIDTH));
     let t = Tokens::get(ui.ctx());
     preferences::preferences_header(ui, &t);
     ui.add_space(10.0);
@@ -1476,7 +1488,9 @@ fn dialog_preferences(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendin
     // over those frames. Asking for the full height as the least it may scroll in
     // (which only applies when the settings overflow it) opens the dialog at full size.
     // A scrollbar of its own: the floating one lies over the right edge of the theme
-    // cards and other full-width rows (#3557).
+    // cards and other full-width rows (#3557). In a window narrower than the dialog asks for,
+    // rows that can't wrap (the theme cards, a pair of choices side by side) scroll sideways
+    // inside it rather than push the dialog off the window.
     preferences_scroll(ui, max, |ui| preferences::preferences_body(ui, app, &t));
     req.close = preferences::preferences_buttons(ui);
     false
@@ -1490,19 +1504,14 @@ fn preferences_scroll(ui: &mut egui::Ui, max: f32, add_contents: impl FnOnce(&mu
         if ui.style().scroll_animation != egui::style::ScrollAnimation::none() {
             ui.style_mut().scroll_animation = egui::style::ScrollAnimation::duration(0.25);
         }
-        egui::ScrollArea::vertical()
-            .id_salt("preferences-dialog-scroll")
-            .max_height(max)
-            .min_scrolled_height(max)
-            .animated(true)
-            .show(ui, add_contents);
+        egui::ScrollArea::both().id_salt("preferences-dialog-scroll").max_height(max).min_scrolled_height(max).animated(true).show(ui, add_contents);
     });
 }
 
 /// `Dialog::NumberPages` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_number_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_number_pages(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
-    use pdfcraft_engine::LabelStyle as L;
+    use pidf_engine::LabelStyle as L;
     ui.label(egui::RichText::new(tl!("Number pages")).font(theme::semibold(18.0)));
     ui.add_space(8.0);
     let Some((_, id)) = app.active_ids() else { return false };
@@ -1561,14 +1570,14 @@ fn dialog_number_pages(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pendi
 }
 
 /// `Dialog::Recovery` content. Returns `false` when it has its own buttons and no footer is wanted.
-fn dialog_recovery(ui: &mut egui::Ui, app: &mut PdfCraftApp) -> bool {
+fn dialog_recovery(ui: &mut egui::Ui, app: &mut PiDFApp) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.add(crate::icons::image("clock-3", 22.0, t.accent));
         ui.label(egui::RichText::new(tl!("Recover unsaved documents?")).font(theme::semibold(18.0)));
     });
     ui.add_space(6.0);
-    ui.label(tl!("PdfCraft didn't shut down normally. These documents had changes that were autosaved:"));
+    ui.label(tl!("PiDF didn't shut down normally. These documents had changes that were autosaved:"));
     ui.add_space(8.0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     egui::Grid::new("recoverable").num_columns(2).spacing([18.0, 6.0]).show(ui, |ui| {
@@ -1598,11 +1607,11 @@ fn dialog_shortcuts(ui: &mut egui::Ui) -> bool {
     };
     // Registered commands first (always in sync with the real bindings), then the
     // keys the document view handles itself.
-    let mut rows: Vec<(String, String)> = pdfcraft_engine::commands::COMMANDS
+    let mut rows: Vec<(String, String)> = pidf_engine::commands::COMMANDS
         .iter()
         .filter_map(|c| c.shortcut.map(|k| (crate::commands::shortcut_label(ui.ctx(), k), tl!(c.label).trim_end_matches('…').to_string())))
         .collect();
-    let key = |s: pdfcraft_engine::commands::Shortcut| crate::commands::shortcut_label(ui.ctx(), s);
+    let key = |s: pidf_engine::commands::Shortcut| crate::commands::shortcut_label(ui.ctx(), s);
     let pair = |a, b| format!("{} / {}", key(a), key(b));
     // Key names, translated where a catalog has them (not scanned as UI literals).
     let named = |k: &str| tl!(k).to_string();
@@ -1652,54 +1661,28 @@ fn dialog_shortcuts(ui: &mut egui::Ui) -> bool {
 /// `Dialog::About` content. Returns `false` when it has its own buttons and no footer is wanted.
 fn dialog_about(ui: &mut egui::Ui, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
-    // Tabs About · Contributors · Models.
-    let tab_id = egui::Id::unique("about_tab");
-    let mut tab = ui.data_mut(|d| d.get_temp::<u8>(tab_id)).unwrap_or(0);
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["About", "Contributors", "Models"].into_iter().enumerate() {
-            let i = i as u8;
-            if widgets::mode_tab(ui, tl!(label), tab == i).clicked() {
-                tab = i;
-            }
-        }
+    ui.horizontal(|ui| {
+        widgets::app_mark(ui, 40.0);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new("PiDF").font(theme::semibold(20.0)));
+            ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pidf_engine::build_info::version())]));
+        });
     });
-    ui.data_mut(|d| d.insert_temp(tab_id, tab));
-    ui.separator();
-    match tab {
-        1 => crate::credits::contributors_ui(ui),
-        2 => crate::credits::models_ui(ui),
-        _ => {
-            ui.horizontal(|ui| {
-                widgets::artcraft_mark(ui, 40.0);
-                ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("PdfCraft").font(theme::semibold(20.0)));
-                    ui.label(crate::i18n::fmt(tl!("Version {v}"), &[("v", &pdfcraft_engine::build_info::version())]));
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."));
-            ui.label(
-                egui::RichText::new(
-                    "Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)",
-                )
-                .color(t.text_muted)
-                .small(),
-            );
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tl!("Part of")).color(t.text_muted));
-                widgets::artcraft_logo(ui, 16.0);
-            });
-            ui.add_space(6.0);
-            if let Some(cmd) = widgets::community_links(ui) {
-                req.link_command = Some(cmd);
-            }
-        }
+    ui.add_space(6.0);
+    ui.label(tl!("A clean-room, open-source PDF application written in Rust. MIT OR Apache-2.0."));
+    ui.label(
+        egui::RichText::new("Rendering: hayro (bootstrap) · UI: egui · Icons: Lucide (ISC) · Fonts: Inter, JetBrains Mono, Dancing Script (OFL)")
+            .color(t.text_muted)
+            .small(),
+    );
+    ui.add_space(12.0);
+    if let Some(cmd) = widgets::community_links(ui) {
+        req.link_command = Some(cmd);
     }
     true
 }
 
-fn dialog_pin_tool(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) -> bool {
+fn dialog_pin_tool(ui: &mut egui::Ui, app: &mut PiDFApp, req: &mut Pending) -> bool {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(tl!("Pin tools to Home")).font(theme::semibold(18.0)));
@@ -1730,7 +1713,7 @@ fn dialog_pin_tool(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) 
     let query = app.pin_tool_search.trim().to_lowercase();
     egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
         let mut toggle = None;
-        for g in pdfcraft_engine::catalog::TOOL_GROUPS {
+        for g in pidf_engine::catalog::TOOL_GROUPS {
             let label = tl!(g.label);
             let blurb = g.sections.first().map(|s| s.items.iter().take(4).map(|i| tl!(i.label)).collect::<Vec<_>>().join(" • ")).unwrap_or_default();
             if !query.is_empty()
@@ -1785,7 +1768,7 @@ fn dialog_pin_tool(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending) 
 }
 
 /// Draw the active dialog's footer and record any requested action in `req`.
-fn dialog_footer(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
+fn dialog_footer(ui: &mut egui::Ui, app: &mut PiDFApp, dialog: Dialog, req: &mut Pending) {
     ui.add_space(16.0);
     app.stage_properties();
     let changed = app.properties_changed();
@@ -1829,7 +1812,7 @@ fn dialog_footer(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: 
                             doc.info
                                 .attachments
                                 .iter()
-                                .find(|attachment| matches!(&attachment.source, pdfcraft_render::AttachmentSource::Document { key: attachment_key } if attachment_key == key))
+                                .find(|attachment| matches!(&attachment.source, pidf_render::AttachmentSource::Document { key: attachment_key } if attachment_key == key))
                                 .map(|attachment| (attachment.description.as_deref().unwrap_or_default().trim().to_owned(), attachment.has_description))
                         });
                         let normalized = description.trim();
@@ -1862,7 +1845,7 @@ fn dialog_footer(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: 
 }
 
 /// Acts on what the dialog asked for, once the modal is drawn.
-fn finish_dialog(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
+fn finish_dialog(app: &mut PiDFApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
     finish_requests(app, dialog, modal_closed, req);
     finish_actions(app, req);
     finish_redactions_and_fields(app, req);
@@ -1871,7 +1854,7 @@ fn finish_dialog(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req:
 }
 
 /// Runs the one-shot requests the dialog made.
-fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
+fn finish_requests(app: &mut PiDFApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
     if let Some(yes) = req.recover {
         let keys: Vec<String> = app.recoverable.iter().map(|m| m.key.clone()).collect();
         if yes {
@@ -1928,7 +1911,7 @@ fn finish_requests(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, re
 }
 
 /// Runs the document actions the dialog asked for.
-fn finish_actions(app: &mut PdfCraftApp, req: &mut Pending) {
+fn finish_actions(app: &mut PiDFApp, req: &mut Pending) {
     if let Some((doc, edit)) = req.attachment_description_now.take() {
         app.attachment_description_draft = None;
         if app.active_ids().is_some_and(|(_, active)| active == doc) {
@@ -1972,7 +1955,7 @@ fn finish_actions(app: &mut PdfCraftApp, req: &mut Pending) {
 }
 
 /// Redaction, hidden-data and field-properties requests.
-fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
+fn finish_redactions_and_fields(app: &mut PiDFApp, req: &mut Pending) {
     match req.redact_now.take() {
         Some(Dialog::RedactPages) => app.redact_pages(),
         Some(Dialog::RedactSearch) => {
@@ -1980,7 +1963,7 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
             app.redact_search.found = Some(n);
         }
         Some(Dialog::RemoveHidden) => {
-            let which: Vec<pdfcraft_engine::Hidden> = app.hidden_draft.found.iter().filter(|f| f.2 && f.1 > 0).map(|f| f.0).collect();
+            let which: Vec<pidf_engine::Hidden> = app.hidden_draft.found.iter().filter(|f| f.2 && f.1 > 0).map(|f| f.0).collect();
             let n: usize = app.hidden_draft.found.iter().filter(|f| f.2).map(|f| f.1).sum();
             if app.apply_edit(Edit::RemoveHidden { which }) {
                 if let Some((_, id)) = app.active_ids() {
@@ -2038,7 +2021,7 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
         && let Some(d) = app.field_props.take()
         && let Some(props) = d.props()
     {
-        let form = |app: &PdfCraftApp| app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|doc| doc.form.clone());
+        let form = |app: &PiDFApp| app.active_ids().and_then(|(_, id)| app.session.get(id)).map(|doc| doc.form.clone());
         // A rename also renames the field in the formulas that read it.
         let before = props.name.as_ref().and_then(|_| form(app));
         // The widget being edited, by object: a radio button that joins a group by its new name
@@ -2060,7 +2043,7 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
             let index =
                 widget.and_then(|obj| after.as_ref()?.iter().find(|f| f.name == name)?.widgets.iter().position(|w| w.obj == obj)).unwrap_or(d.widget);
             if let (Some(before), Some(after)) = (before, after) {
-                let n = pdfcraft_engine::form_calculations_changed(&before, &after).iter().filter(|f| **f != name).count();
+                let n = pidf_engine::form_calculations_changed(&before, &after).iter().filter(|f| **f != name).count();
                 if n > 0 {
                     app.notify(crate::i18n::trn(
                         crate::i18n::current(),
@@ -2078,7 +2061,7 @@ fn finish_redactions_and_fields(app: &mut PdfCraftApp, req: &mut Pending) {
 /// The sentence telling the user where the removed text is still held that applying redactions
 /// leaves as it is, or `None` when it is nowhere else. When the text couldn't be searched for,
 /// the places are those holding any text, and the sentence says they may hold it.
-pub(crate) fn still_holding_note(e: &pdfcraft_engine::RedactionElsewhere) -> Option<String> {
+pub(crate) fn still_holding_note(e: &pidf_engine::RedactionElsewhere) -> Option<String> {
     let count = |n: usize, one: &str, many: &str| match n {
         0 => None,
         1 => Some(tl!(one).to_string()),
@@ -2106,8 +2089,8 @@ pub(crate) fn still_holding_note(e: &pdfcraft_engine::RedactionElsewhere) -> Opt
 /// The sentence telling the user what became of the document's PDF/A or PDF/UA identification
 /// when applying redactions removed the XMP packet that held it (and the redacted text), or
 /// `None` when no such packet was removed.
-pub(crate) fn identification_note(id: &pdfcraft_engine::RedactionIdentification) -> Option<String> {
-    use pdfcraft_engine::RedactionClaim as Claim;
+pub(crate) fn identification_note(id: &pidf_engine::RedactionIdentification) -> Option<String> {
+    use pidf_engine::RedactionClaim as Claim;
     let named = |claim: Claim| -> Option<String> {
         match (id.pdfa == claim, id.pdfua == claim) {
             (true, true) => Some(tl!("PDF/A and PDF/UA").to_string()),
@@ -2131,7 +2114,7 @@ pub(crate) fn identification_note(id: &pdfcraft_engine::RedactionIdentification)
 }
 
 /// Edits built from the dialog's drafts.
-fn finish_edits(app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
+fn finish_edits(app: &mut PiDFApp, dialog: Dialog, req: &mut Pending) {
     if req.props_now
         && let Some(d) = app.comment_props.take()
     {
@@ -2170,6 +2153,9 @@ fn finish_edits(app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
         app.apply_edit(edit);
         app.boxes_draft.seeded = None;
     }
+    if req.spreads_now {
+        crate::spreads::apply(app);
+    }
     if req.protect_now && app.apply_edit(app.protect_draft.edit()) {
         app.protect_draft = Default::default();
         app.notify_tr("Password protection will be applied when you save");
@@ -2197,7 +2183,7 @@ fn finish_edits(app: &mut PdfCraftApp, dialog: Dialog, req: &mut Pending) {
 }
 
 /// Closes (or switches) the dialog, then runs what closing it asked for.
-fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
+fn finish_close(app: &mut PiDFApp, dialog: Dialog, modal_closed: bool, req: &mut Pending) {
     // Protect / Remove security replace the Properties dialog.
     let replaces = req.link_command.is_some_and(|c| c.starts_with("protect.")) || req.open_revision.is_some();
     if modal_closed || req.close || replaces {
@@ -2261,7 +2247,7 @@ mod password_draft_tests {
     use super::*;
     use egui_kittest::Harness;
 
-    fn seed_password_drafts(app: &mut PdfCraftApp) {
+    fn seed_password_drafts(app: &mut PiDFApp) {
         app.start_signing(0, None, None, None);
         let sign = app.sign_draft.as_mut().unwrap();
         sign.step = crate::sign_ui::SignStep::Choose;
@@ -2275,7 +2261,7 @@ mod password_draft_tests {
         app.protect_draft.protection.permissions_password = Some("owner password".into());
     }
 
-    fn assert_protect_cleared(app: &PdfCraftApp) {
+    fn assert_protect_cleared(app: &PiDFApp) {
         assert_eq!(app.protect_draft, crate::protect::ProtectDraft::default());
     }
 
@@ -2284,7 +2270,7 @@ mod password_draft_tests {
         // None and FieldTable return before the ordinary modal-close path; About replaces it.
         for dialog in [None, Some(Dialog::FieldTable), Some(Dialog::About)] {
             let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| {
-                let mut app = PdfCraftApp::new();
+                let mut app = PiDFApp::new();
                 app.set_option("language", "en").unwrap();
                 seed_password_drafts(&mut app);
                 app.dialog = dialog;
@@ -2300,7 +2286,7 @@ mod password_draft_tests {
     fn rendering_preserves_only_the_active_password_draft() {
         for dialog in [Dialog::Protect, Dialog::Sign] {
             let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| {
-                let mut app = PdfCraftApp::new();
+                let mut app = PiDFApp::new();
                 app.set_option("language", "en").unwrap();
                 seed_password_drafts(&mut app);
                 app.dialog = Some(dialog);
@@ -2324,7 +2310,7 @@ mod password_draft_tests {
 
     #[test]
     fn control_close_and_reopen_clears_passwords_without_a_render_between_requests() {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         // The control queue can handle several ui.set requests before the next rendered frame.
         // Repeat both close and replacement flows so stale drafts cannot return on later opens.
         for _ in 0..2 {
@@ -2352,7 +2338,7 @@ mod password_draft_tests {
 
     #[test]
     fn selecting_the_active_protect_dialog_keeps_its_password() {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         app.set_option("dialog", "protect").unwrap();
         app.protect_draft.password = "current password".into();
         app.protect_draft.confirm = "current password".into();
@@ -2363,7 +2349,7 @@ mod password_draft_tests {
 
     #[test]
     fn commands_discard_replaced_password_drafts_before_the_next_control_request() {
-        let mut app = PdfCraftApp::new();
+        let mut app = PiDFApp::new();
         for _ in 0..2 {
             seed_password_drafts(&mut app);
             app.dialog = Some(Dialog::Protect);

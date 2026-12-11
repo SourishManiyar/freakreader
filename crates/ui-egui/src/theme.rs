@@ -2,9 +2,12 @@
 //! one blue accent; Dark Gray keeps pages white). Every custom widget reads `Tokens::get`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use egui::epaint::text::{FallbackAlign, FontTweak, HintingTarget, SmoothHinting};
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Response, Stroke, Vec2, Visuals};
+use pidf_ui_common::color::Rgba;
+use pidf_ui_common::palette::{self, Base, Palette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ThemeKind {
@@ -25,7 +28,7 @@ pub enum ThemePreference {
 
 impl ThemePreference {
     /// The colours to draw. `system` is what the operating system says, `None` when it says
-    /// nothing; `fallback` is supplied by the caller. PdfCraft uses Light for an unknown desktop.
+    /// nothing; `fallback` is supplied by the caller. PiDF uses Light for an unknown desktop.
     pub fn resolve(self, system: Option<bool>, fallback: ThemeKind) -> ThemeKind {
         match self {
             Self::Light => ThemeKind::Light,
@@ -39,7 +42,23 @@ impl ThemePreference {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// The built-in palette a theme kind draws with.
+pub fn base_of(kind: ThemeKind) -> Base {
+    match kind {
+        ThemeKind::Light => Base::Light,
+        ThemeKind::Dark => Base::Dark,
+    }
+}
+
+/// The theme kind (light or dark styling) a palette base draws as.
+pub fn kind_of(base: Base) -> ThemeKind {
+    match base {
+        Base::Light => ThemeKind::Light,
+        Base::Dark => ThemeKind::Dark,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub kind: ThemeKind,
     /// Title/tab strip.
@@ -69,62 +88,72 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// The built-in palette for `kind` (`pidf_ui_common::palette`, shared with theme files).
     pub fn for_kind(kind: ThemeKind) -> Self {
-        match kind {
-            ThemeKind::Light => Self {
-                kind,
-                titlebar: Color32::from_rgb(0xE9, 0xE9, 0xEB),
-                chrome: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                panel: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                pasteboard: Color32::from_rgb(0xF1, 0xF1, 0xF3),
-                card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                border: Color32::from_rgb(0xDA, 0xDA, 0xDE),
-                divider: Color32::from_rgb(0xE8, 0xE8, 0xEB),
-                text: Color32::from_rgb(0x22, 0x22, 0x26),
-                text_muted: Color32::from_rgb(0x5E, 0x5E, 0x66),
-                text_faint: Color32::from_rgb(0x6B, 0x6B, 0x73),
-                icon: Color32::from_rgb(0x44, 0x44, 0x4B),
-                hover: Color32::from_rgb(0xF0, 0xF0, 0xF3),
-                pressed: Color32::from_rgb(0xE4, 0xE4, 0xE9),
-                selected: Color32::from_rgb(0xE6, 0xEE, 0xFD),
-                accent: Color32::from_rgb(0x1B, 0x63, 0xE0),
-                accent_text: Color32::from_rgb(0x17, 0x55, 0xC4),
-                accent_soft: Color32::from_rgb(0xE3, 0xEC, 0xFD),
-                field: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                badge_new: Color32::from_rgb(0x1B, 0x63, 0xE0),
-                page_shadow: Color32::from_black_alpha(34),
-                radius: 6,
-            },
-            ThemeKind::Dark => Self {
-                kind,
-                titlebar: Color32::from_rgb(0x1B, 0x1B, 0x1E),
-                chrome: Color32::from_rgb(0x26, 0x26, 0x2A),
-                panel: Color32::from_rgb(0x26, 0x26, 0x2A),
-                pasteboard: Color32::from_rgb(0x19, 0x19, 0x1C),
-                card: Color32::from_rgb(0x2E, 0x2E, 0x33),
-                border: Color32::from_rgb(0x3C, 0x3C, 0x43),
-                divider: Color32::from_rgb(0x33, 0x33, 0x39),
-                text: Color32::from_rgb(0xEC, 0xEC, 0xEF),
-                text_muted: Color32::from_rgb(0xAE, 0xAE, 0xB6),
-                text_faint: Color32::from_rgb(0x97, 0x97, 0x9E),
-                icon: Color32::from_rgb(0xD4, 0xD4, 0xDA),
-                hover: Color32::from_rgb(0x34, 0x34, 0x3A),
-                pressed: Color32::from_rgb(0x3E, 0x3E, 0x45),
-                selected: Color32::from_rgb(0x23, 0x3A, 0x63),
-                accent: Color32::from_rgb(0x4B, 0x8B, 0xF5),
-                accent_text: Color32::from_rgb(0x8C, 0xB6, 0xFA),
-                accent_soft: Color32::from_rgb(0x24, 0x36, 0x57),
-                field: Color32::from_rgb(0x1E, 0x1E, 0x22),
-                badge_new: Color32::from_rgb(0x3D, 0x7D, 0xEE),
-                page_shadow: Color32::from_black_alpha(120),
-                radius: 6,
-            },
+        Self::from_palette(kind, &Palette::builtin(base_of(kind)), palette::DEFAULT_RADIUS)
+    }
+
+    /// Tokens from a palette. Destructured without `..`, so a colour added on either side is a
+    /// compile error here rather than a token that silently keeps its default.
+    pub fn from_palette(kind: ThemeKind, p: &Palette, radius: u8) -> Self {
+        let Palette {
+            titlebar,
+            chrome,
+            panel,
+            pasteboard,
+            card,
+            border,
+            divider,
+            text,
+            text_muted,
+            text_faint,
+            icon,
+            hover,
+            pressed,
+            selected,
+            accent,
+            accent_text,
+            accent_soft,
+            field,
+            badge_new,
+            page_shadow,
+        } = *p;
+        let c = |x: Rgba| Color32::from_rgb(x.r, x.g, x.b);
+        Self {
+            kind,
+            titlebar: c(titlebar),
+            chrome: c(chrome),
+            panel: c(panel),
+            pasteboard: c(pasteboard),
+            card: c(card),
+            border: c(border),
+            divider: c(divider),
+            text: c(text),
+            text_muted: c(text_muted),
+            text_faint: c(text_faint),
+            icon: c(icon),
+            hover: c(hover),
+            pressed: c(pressed),
+            selected: c(selected),
+            accent: c(accent),
+            accent_text: c(accent_text),
+            accent_soft: c(accent_soft),
+            field: c(field),
+            badge_new: c(badge_new),
+            // The one translucent token.
+            page_shadow: Color32::from_rgba_unmultiplied(page_shadow.r, page_shadow.g, page_shadow.b, page_shadow.a),
+            radius: radius.min(palette::RADIUS_MAX),
         }
+    }
+
+    /// Tokens for a theme file (already validated and corrected by `pidf_ui_common`).
+    pub fn from_theme(theme: &pidf_ui_common::theme::Theme) -> Self {
+        Self::from_palette(kind_of(theme.spec.base), &theme.palette, theme.radius)
     }
 
     /// Return the cached theme tokens, falling back to the light palette before the first apply.
     pub fn get(ctx: &egui::Context) -> Self {
-        ctx.data(|d| d.get_temp::<Tokens>(egui::Id::unique("pdfcraft-theme"))).unwrap_or_else(|| Self::for_kind(ThemeKind::Light))
+        ctx.data(|d| d.get_temp::<Tokens>(egui::Id::unique("pidf-theme"))).unwrap_or_else(|| Self::for_kind(ThemeKind::Light))
     }
 
     pub fn dark(&self) -> bool {
@@ -185,7 +214,7 @@ pub fn hand(resp: Response) -> Response {
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    install_fonts_for(ctx, CjkPreference::Default);
+    install_fonts_for(ctx, CjkPreference::Default, UiFont::Inter);
 }
 
 /// The interface language's claim on the CJK fallback faces.
@@ -210,10 +239,94 @@ impl CjkPreference {
 }
 
 /// Install the interface fonts with the CJK fallback order for the UI language (Chinese
-/// first for Chinese, Japanese first otherwise). Call it when the language changes; the new
-/// faces take effect next frame.
-pub fn install_fonts_for(ctx: &egui::Context, cjk: CjkPreference) {
-    ctx.set_fonts(installed_font_definitions(cjk));
+/// first for Chinese, Japanese first otherwise) and `ui_font` as the interface's face. Call it
+/// when either changes; the new faces take effect next frame.
+pub fn install_fonts_for(ctx: &egui::Context, cjk: CjkPreference, ui_font: UiFont) {
+    let mut fonts = installed_font_definitions(cjk);
+    ui_font.apply(&mut fonts);
+    ctx.set_fonts(fonts);
+}
+
+/// Preferences ▸ Appearance ▸ Interface font: the faces the interface can be drawn in. Only faces
+/// this build already ships under an allowed licence (AGENTS.md §1.2–1.4): Inter, the interface's
+/// own; Ubuntu Light and Hack, which egui bundles (`ATTRIBUTION.toml`, `epaint_default_fonts`);
+/// JetBrains Mono, the code face; and BIZ UDPGothic, from the craft-fonts build input when the
+/// build has it. A new face goes into craft-fonts first, never into this repository.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFont {
+    #[default]
+    Inter,
+    Ubuntu,
+    BizUdpGothic,
+    #[serde(rename = "jetbrains-mono")]
+    JetBrainsMono,
+    Hack,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 5] = [UiFont::Inter, UiFont::Ubuntu, UiFont::BizUdpGothic, UiFont::JetBrainsMono, UiFont::Hack];
+
+    /// The face's name, as Preferences shows it (a typeface's name, never translated).
+    pub fn label(self) -> &'static str {
+        match self {
+            UiFont::Inter => "Inter",
+            UiFont::Ubuntu => "Ubuntu Light",
+            UiFont::BizUdpGothic => "BIZ UDPGothic",
+            UiFont::JetBrainsMono => "JetBrains Mono",
+            UiFont::Hack => "Hack",
+        }
+    }
+
+    /// The faces' names in the font definitions for regular, medium and semibold text. A face with
+    /// one weight serves all three, as egui draws no synthetic bold.
+    fn faces(self) -> Option<[String; 3]> {
+        let one = |name: &str| Some([name.to_owned(), name.to_owned(), name.to_owned()]);
+        match self {
+            UiFont::Inter => Some(["Inter".into(), "Inter-Medium".into(), "Inter-SemiBold".into()]),
+            UiFont::Ubuntu => one("Ubuntu-Light"),
+            UiFont::JetBrainsMono => one("JetBrainsMono"),
+            UiFont::Hack => one("Hack"),
+            UiFont::BizUdpGothic => {
+                let faces = pidf_fonts::ui_japanese_fonts();
+                let style = |s: &str| faces.iter().find(|f| f.family == "BIZ UDPGothic" && f.style == s).map(|f| f.name());
+                let regular = style("Regular")?;
+                let bold = style("Bold").unwrap_or_else(|| regular.clone());
+                Some([regular.clone(), regular, bold])
+            }
+        }
+    }
+
+    /// Whether this build has the face (BIZ UDPGothic needs craft-fonts).
+    pub fn available(self) -> bool {
+        self.faces().is_some()
+    }
+
+    /// The faces this build can offer, in [`Self::ALL`]'s order.
+    pub fn offered() -> Vec<UiFont> {
+        Self::ALL.into_iter().filter(|f| f.available()).collect()
+    }
+
+    /// Make this the interface's face in `fonts`: first in the proportional family and in the
+    /// medium and semibold ones, with Inter and the rest after it for the characters it lacks.
+    /// Monospaced text keeps JetBrains Mono. Nothing changes for Inter, or for a face `fonts`
+    /// doesn't hold.
+    pub fn apply(self, fonts: &mut FontDefinitions) {
+        if self == UiFont::Inter {
+            return;
+        }
+        let Some([regular, medium, semibold]) = self.faces() else { return };
+        if [&regular, &medium, &semibold].iter().any(|name| !fonts.font_data.contains_key(name.as_str())) {
+            return;
+        }
+        for (family, name) in
+            [(FontFamily::Proportional, regular), (FontFamily::Name("medium".into()), medium), (FontFamily::Name("semibold".into()), semibold)]
+        {
+            let stack = fonts.families.entry(family).or_default();
+            stack.retain(|n| *n != name);
+            stack.insert(0, name);
+        }
+    }
 }
 
 /// The name of the installed face [`installed_font_definitions`] may add after the embedded ones.
@@ -267,7 +380,7 @@ fn installed_fallback_need(cjk: CjkPreference, has_embedded_hans: bool) -> crate
 /// Korean text, such as a file name or a tab title, and Hebrew file names (#586) draw in a build
 /// without such faces.
 ///
-/// `PDFCRAFT_SYSTEM_FONTS=0` leaves them out.
+/// `PIDF_SYSTEM_FONTS=0` leaves them out.
 pub fn installed_font_definitions(cjk: CjkPreference) -> FontDefinitions {
     #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
     let mut fonts = font_definitions_for(cjk == CjkPreference::SimplifiedChinese);
@@ -289,10 +402,10 @@ pub fn installed_font_definitions(cjk: CjkPreference) -> FontDefinitions {
                 stack.push(name.to_owned());
             }
         }
-        let need = installed_fallback_need(cjk, !pdfcraft_fonts::ui_chinese_fonts().is_empty());
+        let need = installed_fallback_need(cjk, !pidf_fonts::ui_chinese_fonts().is_empty());
         if let Some(data) = fallback(need) {
             fonts.font_data.insert(SYSTEM_FALLBACK.to_owned(), data);
-            let japanese: Vec<String> = pdfcraft_fonts::ui_japanese_fonts().iter().map(|f| f.name()).collect();
+            let japanese: Vec<String> = pidf_fonts::ui_japanese_fonts().iter().map(|f| f.name()).collect();
             for stack in fonts.families.values_mut() {
                 let at = match need {
                     Need::Other => None,
@@ -362,7 +475,7 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
         fonts.font_data.insert(name.to_owned(), Arc::new(data));
     };
     // Shared with typed signatures' fallback glyphs, so the font is embedded once.
-    add(&mut fonts, "Inter", pdfcraft_fonts::INTER_REGULAR);
+    add(&mut fonts, "Inter", pidf_fonts::INTER_REGULAR);
     add(&mut fonts, "Inter-Medium", include_bytes!("../../../assets/fonts/Inter-Medium.ttf"));
     add(&mut fonts, "Inter-SemiBold", include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"));
     add(&mut fonts, "JetBrainsMono", include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf"));
@@ -371,8 +484,8 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
     // Keep missing Latin/Cyrillic letters in the app's own faces (for example Bulgarian ѝ,
     // absent from JetBrains Mono), before egui's defaults or optional system/CJK fallbacks.
     fonts.families.entry(FontFamily::Monospace).or_default().insert(1, "Inter".to_owned());
-    // The same static bytes pdfcraft-fonts uses for Japanese/Chinese text in PDFs: one copy, not two.
-    for face in pdfcraft_fonts::ui_cjk_fonts(prefer_hans) {
+    // The same static bytes pidf-fonts uses for Japanese/Chinese text in PDFs: one copy, not two.
+    for face in pidf_fonts::ui_cjk_fonts(prefer_hans) {
         let name = face.name();
         // Japanese and Chinese faces have distinct family names, so no collision here.
         if !fonts.font_data.contains_key(&name) {
@@ -385,12 +498,12 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
     // Arabic-script faces (file names, document titles), Telugu faces (the Telugu interface,
     // file names), Hebrew faces (file names, text being edited), Thai faces and Devanagari faces
     // (the Hindi interface) after the CJK ones; the ranges don't overlap.
-    for face in pdfcraft_fonts::ui_arabic_fonts()
+    for face in pidf_fonts::ui_arabic_fonts()
         .into_iter()
-        .chain(pdfcraft_fonts::ui_telugu_fonts())
-        .chain(pdfcraft_fonts::ui_hebrew_fonts())
-        .chain(pdfcraft_fonts::ui_thai_fonts())
-        .chain(pdfcraft_fonts::ui_devanagari_fonts())
+        .chain(pidf_fonts::ui_telugu_fonts())
+        .chain(pidf_fonts::ui_hebrew_fonts())
+        .chain(pidf_fonts::ui_thai_fonts())
+        .chain(pidf_fonts::ui_devanagari_fonts())
     {
         let name = face.name();
         if !fonts.font_data.contains_key(&name) {
@@ -403,6 +516,9 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
             }
         }
     }
+    // U+FFFD, which the app shows for text that isn't UTF-8, is in JetBrains Mono and in none of
+    // Inter or egui's defaults. Last of the embedded faces, so it only draws what they all lack.
+    fonts.families.entry(FontFamily::Proportional).or_default().push("JetBrainsMono".to_owned());
     let fallback: Vec<String> = fonts.families[&FontFamily::Proportional].clone();
     for (fam, primary) in [("medium", "Inter-Medium"), ("semibold", "Inter-SemiBold")] {
         let mut stack = vec![primary.to_owned()];
@@ -412,25 +528,82 @@ fn font_definitions_for_platform(prefer_hans: bool, platform: FontPolicyPlatform
     fonts
 }
 
+/// The interface type ramp: the size a widget asks for, moved onto one of a few steps.
+///
+/// Widgets name the size they were first drawn at (11, 11.5, 12.5, 13.5…). Read side by side,
+/// a dozen sizes a half point apart look like mistakes rather than hierarchy, and 13 px Inter is
+/// small at 100 % scaling. Every request goes through here so the whole interface sits on
+/// caption 12, secondary 13, body 14, subtitle 16, title 18 and heading 20, with badges below
+/// 10 points kept nearly as they are, since they fill fixed chips.
+pub fn ui_size(size: f32) -> f32 {
+    scaled(ramp(size), text_scale())
+}
+
+/// Preferences ▸ Appearance ▸ Interface text size, in percent: what it offers.
+pub const TEXT_SIZES: [u16; 5] = [90, 100, 110, 120, 130];
+
+/// The interface text size in effect, as `f32` bits (1.0 until [`set_text_scale`]). One for the
+/// whole app, as the fonts are: every widget reads it through [`ui_size`].
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+/// The interface text size in effect, as a factor.
+pub fn text_scale() -> f32 {
+    f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+/// Make `percent` (one of [`TEXT_SIZES`]; anything else is 100) the interface text size. Returns
+/// whether it changed, so the caller can lay the styles out again ([`apply`]).
+pub fn set_text_scale(percent: u16) -> bool {
+    let factor = if TEXT_SIZES.contains(&percent) { f32::from(percent) / 100.0 } else { 1.0 };
+    TEXT_SCALE.swap(factor.to_bits(), Ordering::Relaxed) != factor.to_bits()
+}
+
+/// A ramp step at the interface text size `scale`, on whole half points so text stays on the
+/// pixel grid at 100 % and 200 % displays.
+fn scaled(size: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (size * scale * 2.0).round() / 2.0
+}
+
+/// The step of the ramp a size asked for sits on ([`ui_size`]).
+fn ramp(size: f32) -> f32 {
+    match size {
+        s if !s.is_finite() || s <= 0.0 => 14.0,
+        s if s < 10.0 => s + 0.5,
+        s if s < 12.0 => 12.0,
+        s if s < 13.0 => 13.0,
+        s if s < 14.0 => 14.0,
+        s if s < 16.0 => 16.0,
+        s if s < 18.0 => 18.0,
+        s if s <= 20.0 => 20.0,
+        s => s + 2.0,
+    }
+}
+
 pub fn regular(size: f32) -> FontId {
-    FontId::proportional(size)
+    FontId::proportional(ui_size(size))
 }
 pub fn medium(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("medium".into()))
+    FontId::new(ui_size(size), FontFamily::Name("medium".into()))
 }
 pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
+    FontId::new(ui_size(size), FontFamily::Name("semibold".into()))
 }
 
 /// Install the palette, widget styling, text sizes and right-to-left flag for the chosen theme.
 pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
+    apply_tokens(ctx, Tokens::for_kind(kind));
+}
+
+/// [`apply`] with given tokens: a built-in theme, or a theme file over one
+/// (`PiDFApp::effective_tokens`).
+pub fn apply_tokens(ctx: &egui::Context, t: Tokens) {
     // Keep the native window inherited. A concrete egui theme pins macOS's
     // NSWindow appearance and prevents winit from delivering ThemeChanged.
     // Our saved choice owns the palette; both egui branches receive it below.
     ctx.set_theme(egui::ThemePreference::System);
     let rtl = crate::i18n::current().rtl();
-    let t = Tokens::for_kind(kind);
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("pdfcraft-theme"), t));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("pidf-theme"), t));
     let mut v = if t.dark() { Visuals::dark() } else { Visuals::light() };
     v.panel_fill = t.panel;
     v.window_fill = t.card;
@@ -475,9 +648,11 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
         // RTL languages mirror stock chrome (menus, combo boxes, scroll bars, headers).
         // Labels still get their paragraph direction explicitly from `bidi::ui_direction`.
         s.right_to_left = rtl;
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 5.0);
-        s.spacing.menu_margin = egui::Margin::same(6);
+        // Room to breathe across a row: wider gaps and button sides than egui's compact defaults.
+        // Rows keep their height, so dense dialogs (Print, Preferences) still fit a small window.
+        s.spacing.item_spacing = egui::vec2(10.0, 6.0);
+        s.spacing.button_padding = egui::vec2(12.0, 5.0);
+        s.spacing.menu_margin = egui::Margin::same(8);
         s.spacing.scroll.bar_width = 8.0;
         s.spacing.scroll.floating = true;
         s.spacing.scroll.floating_width = 3.0;
@@ -496,7 +671,7 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
 
 /// Return the stable egui id holding the current right-to-left style flag.
 fn direction_key() -> egui::Id {
-    egui::Id::unique("pdfcraft-style-right-to-left")
+    egui::Id::unique("pidf-style-right-to-left")
 }
 
 /// Keep stock egui chrome's direction in step with the drawing language, after a language
@@ -517,17 +692,10 @@ pub fn sync_direction(ctx: &egui::Context) {
     }
 }
 
-/// WCAG 2 contrast ratio between two opaque colours.
+/// WCAG 2 contrast ratio between two opaque colours (`pidf_ui_common::color::contrast`,
+/// the same arithmetic theme files are checked with).
 pub fn contrast(a: Color32, b: Color32) -> f32 {
-    let lum = |c: Color32| {
-        let lin = |v: u8| {
-            let s = v as f32 / 255.0;
-            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    };
-    let (x, y) = (lum(a) + 0.05, lum(b) + 0.05);
-    x.max(y) / x.min(y)
+    pidf_ui_common::color::contrast(Rgba::rgb(a.r(), a.g(), a.b()), Rgba::rgb(b.r(), b.g(), b.b()))
 }
 
 /// `color` as text on `background`: itself when it reads (a WCAG 2 contrast of at least 3:1, the
